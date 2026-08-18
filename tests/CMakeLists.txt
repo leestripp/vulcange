@@ -68,9 +68,10 @@ add_executable(vge_tests
     terrain_tests.cpp
     veg_tests.cpp
     weather_tests.cpp
+    physics_tests.cpp
     ${VGE_TEST_SHADERS}
 )
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render doctest::doctest vge_warnings)
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics doctest::doctest vge_warnings)
 target_compile_definitions(vge_tests PRIVATE VGE_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 
 include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)

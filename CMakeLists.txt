@@ -43,11 +43,28 @@ FetchContent_Declare(meshoptimizer
     GIT_SHALLOW    TRUE)
 FetchContent_MakeAvailable(meshoptimizer)
 
+# ---- Third-party: Jolt Physics (Plan §11.2, MIT) ----
+FetchContent_Declare(jolt
+    GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+    GIT_TAG        v5.3.0
+    GIT_SHALLOW    TRUE
+    SOURCE_SUBDIR  Build)
+set(DOUBLE_PRECISION OFF CACHE BOOL "" FORCE)
+set(GENERATE_DEBUG_SYMBOLS OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE) # vge_warnings governs our code
+set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE) # we derive from JPH::JobSystemWithBarrier
+FetchContent_MakeAvailable(jolt)
+# Jolt headers must not trip the -Werror policy when consumed.
+get_target_property(JOLT_INCLUDE_DIRS Jolt INTERFACE_INCLUDE_DIRECTORIES)
+set_target_properties(Jolt PROPERTIES
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${JOLT_INCLUDE_DIRS}")
+
 add_subdirectory(engine/math)
 add_subdirectory(engine/async)
 add_subdirectory(engine/platform)
 add_subdirectory(engine/gpu)
 add_subdirectory(engine/render)
+add_subdirectory(engine/physics)
 
 if(VGE_BUILD_APP)
     add_subdirectory(app)
