@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Terrain heightmap generation (Plan §9.1): 1024x1024 normalized ridged-fBm
+// heightfield, written once and sampled by the terrain mesh shader with a
+// bilinear sampler (bicubic filtering is a roadmap item). Exact pcg3d
+// integer-hash value noise keeps the field deterministic across GPUs.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 3, r16f) writeonly uniform image2D storage_images[];
+
+layout(push_constant) uniform Push {
+    uint dst_img;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} push;
+
+uvec3 pcg3d(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
+
+float lattice_hash(ivec3 c) {
+    return float(pcg3d(uvec3(c)).x) * (1.0 / 4294967296.0);
+}
+
+float value_noise(vec3 p) {
+    const ivec3 i = ivec3(floor(p));
+    const vec3 f = fract(p);
+    const vec3 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(lattice_hash(i + ivec3(0, 0, 0)), lattice_hash(i + ivec3(1, 0, 0)), u.x),
+                   mix(lattice_hash(i + ivec3(0, 1, 0)), lattice_hash(i + ivec3(1, 1, 0)), u.x),
+                   u.y),
+               mix(mix(lattice_hash(i + ivec3(0, 0, 1)), lattice_hash(i + ivec3(1, 0, 1)), u.x),
+                   mix(lattice_hash(i + ivec3(0, 1, 1)), lattice_hash(i + ivec3(1, 1, 1)), u.x),
+                   u.y),
+               u.z);
+}
+
+// Ridged multifractal: sharp crests at (1 - |2n - 1|)^2 per octave.
+float ridged_fbm(vec2 p) {
+    float sum = 0.0;
+    float amp = 0.5;
+    for (int o = 0; o < 5; ++o) {
+        const float n = value_noise(vec3(p, 17.31 * float(o))); // z slice per octave
+        const float r = 1.0 - abs(2.0 * n - 1.0);
+        sum += amp * r * r;
+        p *= 2.13;
+        amp *= 0.5;
+    }
+    return sum; // ~[0, 0.97]
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= 1024 || px.y >= 1024) {
+        return;
+    }
+    const vec2 uv = (vec2(px) + 0.5) / 1024.0;
+    const float h = ridged_fbm(uv * 7.0);
+    imageStore(storage_images[nonuniformEXT(push.dst_img)], px, vec4(h, 0.0, 0.0, 1.0));
+}

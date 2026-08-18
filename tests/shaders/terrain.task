@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Terrain node task shader (Plan §9.1): frustum-culls quadtree nodes against
+// the camera planes (conservative sphere: node rect + full height range) and
+// emits one mesh workgroup per visible node. The LOD split itself is the
+// CPU quadtree in vge::render::terrain.
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform FrameUBO {
+    mat4 view;
+    mat4 proj;
+    vec3 light_dir;
+    float pad0;
+    vec3 camera_pos;
+    float pad1;
+    vec4 frustum_planes[6]; // (n, d): inside when n.p + d >= 0
+} ubo;
+
+layout(set = 0, binding = 1) readonly buffer DataBuf { uint data[]; } buffers[];
+
+layout(push_constant) uniform Push {
+    uint node_buf;   // 4 floats per node: origin_x, origin_z, size, level
+    uint height_tex;
+    uint node_count;
+    float extent;
+    float max_height;
+} push;
+
+taskPayloadSharedEXT struct Payload {
+    uint node_indices[32];
+} payload;
+
+shared uint s_visible_count;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0) {
+        s_visible_count = 0;
+    }
+    barrier();
+
+    const uint gid = gl_GlobalInvocationID.x;
+    bool visible = false;
+    if (gid < push.node_count) {
+        const uint b = nonuniformEXT(push.node_buf);
+        const float ox = uintBitsToFloat(buffers[b].data[gid * 4 + 0]);
+        const float oz = uintBitsToFloat(buffers[b].data[gid * 4 + 1]);
+        const float size = uintBitsToFloat(buffers[b].data[gid * 4 + 2]);
+        // Conservative bounds sphere: rect half-diagonal + half height range.
+        const vec3 center = vec3(ox + size * 0.5, push.max_height * 0.5, oz + size * 0.5);
+        const float radius = sqrt(2.0 * size * size * 0.25 +
+                                  push.max_height * push.max_height * 0.25);
+        visible = true;
+        for (uint i = 0; i < 6; ++i) {
+            const vec4 plane = ubo.frustum_planes[i];
+            if (dot(plane.xyz, center) + plane.w < -radius) {
+                visible = false;
+                break;
+            }
+        }
+    }
+
+    if (visible) {
+        const uint slot = atomicAdd(s_visible_count, 1);
+        payload.node_indices[slot] = gid;
+    }
+    barrier();
+    EmitMeshTasksEXT(s_visible_count, 1, 1);
+}
