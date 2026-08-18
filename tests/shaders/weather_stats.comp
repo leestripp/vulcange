@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Lit-particle statistics (Plan §5.7 weather): per visible drop, the fog
+// in-scatter luminance at its froxel, accumulated per altitude band for the
+// test harness. Runs in compute because storage atomics are core there —
+// vertex/fragment pipeline stores need features this device config does not
+// enable.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform Frame {
+    mat4 view;
+    mat4 proj;
+    vec4 light_dir;
+    vec4 camera_pos;
+    vec4 frustum_planes[6];
+    mat4 inv_view_proj;
+} ubo;
+
+layout(set = 0, binding = 1) buffer DataBuf { uint data[]; } buffers[];
+
+layout(push_constant) uniform Push {
+    uint particle_buf;
+    uint volume_buf;
+    uint stats_buf; // {low_count, low_lum, high_count, high_lum}
+    uint particle_count;
+    float z_near;
+    float z_far;
+    float fog_y;
+    uint pad0;
+} push;
+
+const ivec3 kGrid = ivec3(16, 9, 24);
+
+float read_float(uint buf, uint i) {
+    return uintBitsToFloat(buffers[nonuniformEXT(buf)].data[i]);
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= push.particle_count) {
+        return;
+    }
+    const uint base = i * 8;
+    const float life = read_float(push.particle_buf, base + 3);
+    if (life <= 0.0) {
+        return;
+    }
+    const vec3 center = vec3(read_float(push.particle_buf, base + 0),
+                             read_float(push.particle_buf, base + 1),
+                             read_float(push.particle_buf, base + 2));
+    const vec4 view_pos = ubo.view * vec4(center, 1.0);
+    const float dist = -view_pos.z;
+    if (dist <= 0.0) {
+        return;
+    }
+    const vec4 clip = ubo.proj * view_pos;
+    const vec3 ndc = clip.xyz / clip.w;
+    if (any(greaterThanEqual(abs(ndc.xy), vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return; // off-screen drops don't count
+    }
+
+    // Froxel lookup (mirror of fog_volume.comp's parameterization).
+    const ivec2 tile = clamp(ivec2((ndc.xy * 0.5 + 0.5) * vec2(kGrid.xy)), ivec2(0),
+                             kGrid.xy - 1);
+    const int slice = clamp(int(floor(log(max(dist, push.z_near) / push.z_near) /
+                                      log(push.z_far / push.z_near) * float(kGrid.z))),
+                            0, kGrid.z - 1);
+    const uint cell = (uint(slice) * uint(kGrid.y) + uint(tile.y)) * uint(kGrid.x) + uint(tile.x);
+    const uint vb = nonuniformEXT(push.volume_buf);
+    const vec3 in_scatter = vec3(uintBitsToFloat(buffers[vb].data[cell * 4 + 0]),
+                                 uintBitsToFloat(buffers[vb].data[cell * 4 + 1]),
+                                 uintBitsToFloat(buffers[vb].data[cell * 4 + 2]));
+
+    const uint band = center.y < push.fog_y + 1.5 ? 0u : 1u;
+    const uint sb = nonuniformEXT(push.stats_buf);
+    atomicAdd(buffers[sb].data[band * 2 + 0], 1u);
+    const float lum = dot(in_scatter, vec3(0.2126, 0.7152, 0.0722));
+    atomicAdd(buffers[sb].data[band * 2 + 1], uint(min(lum, 4.0) * 4096.0));
+}
