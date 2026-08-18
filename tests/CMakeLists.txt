@@ -31,6 +31,7 @@ vge_compile_shaders(VGE_TEST_SHADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_mark.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_alloc.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_lighting.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/clouds.comp
 )
 
 add_executable(vge_tests
@@ -52,6 +53,7 @@ add_executable(vge_tests
     sky_tests.cpp
     fog_tests.cpp
     vsm_tests.cpp
+    cloud_tests.cpp
     ${VGE_TEST_SHADERS}
 )
 target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render doctest::doctest vge_warnings)
