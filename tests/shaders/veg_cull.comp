@@ -1,0 +1,94 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Vegetation instance generation + culling (Plan §9.2): one thread per
+// candidate slot of a jittered lattice centred on the camera. Candidates
+// are planted on the heightfield, distance-culled (d > d_max), density-
+// filtered by hash, and frustum-culled; survivors are compacted into the
+// instance SSBO and counted into the indirect draw command. Hi-Z occlusion
+// culling (stage 3) and the spatial hash grid are roadmap items — the test
+// scene is an open field where occlusion cannot fire.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) uniform FrameUBO {
+    mat4 view;
+    mat4 proj;
+    vec3 light_dir;
+    float pad0;
+    vec3 camera_pos;
+    float pad1;
+    vec4 frustum_planes[6]; // (n, d): inside when n.p + d >= 0
+} ubo;
+
+layout(set = 0, binding = 1) buffer DataBuf { uint data[]; } buffers[];
+layout(set = 0, binding = 2) uniform sampler2D textures[];
+
+layout(push_constant) uniform Push {
+    uint instance_buf;  // 4 floats per instance: x, y, z, hash
+    uint indirect_buf;  // VkDrawIndirectCommand {3, count, 0, 0}
+    uint height_tex;
+    uint lattice;       // candidates per axis
+    float spacing;      // lattice spacing (m)
+    float max_dist;     // distance cull radius (m)
+    float extent;       // terrain extent for heightmap uv
+    float max_height;
+} push;
+
+uvec3 pcg3d(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= push.lattice * push.lattice) {
+        return;
+    }
+    const uvec2 cell = uvec2(idx % push.lattice, idx / push.lattice);
+    const uvec3 h = pcg3d(uvec3(cell, 0x9E3779B9u));
+    const vec3 rand = vec3(h) * (1.0 / 4294967296.0);
+
+    // Jittered lattice position around the camera.
+    const vec2 base = ubo.camera_pos.xz +
+        (vec2(cell) - float(push.lattice) * 0.5) * push.spacing;
+    const vec2 xz = base + (rand.xy - 0.5) * push.spacing * 0.9;
+
+    // Plant on the heightfield.
+    const vec2 uv = xz / push.extent + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+        return;
+    }
+    const float y = textureLod(textures[nonuniformEXT(push.height_tex)], uv, 0.0).r *
+                    push.max_height;
+
+    // Density filter: keep ~55% of candidates.
+    if (rand.z > 0.55) {
+        return;
+    }
+
+    // Stage 1: distance cull.
+    const vec3 pos = vec3(xz.x, y, xz.y);
+    if (distance(pos, ubo.camera_pos.xyz) > push.max_dist) {
+        return;
+    }
+
+    // Stage 2: frustum cull (small radius for the blade height).
+    for (uint i = 0; i < 6; ++i) {
+        const vec4 plane = ubo.frustum_planes[i];
+        if (dot(plane.xyz, pos + vec3(0.0, 0.4, 0.0)) + plane.w < -0.6) {
+            return;
+        }
+    }
+
+    // Compact: append instance and bump the indirect instanceCount.
+    const uint slot = atomicAdd(buffers[nonuniformEXT(push.indirect_buf)].data[1], 1u);
+    const uint ib = nonuniformEXT(push.instance_buf);
+    buffers[ib].data[slot * 4 + 0] = floatBitsToUint(pos.x);
+    buffers[ib].data[slot * 4 + 1] = floatBitsToUint(pos.y);
+    buffers[ib].data[slot * 4 + 2] = floatBitsToUint(pos.z);
+    buffers[ib].data[slot * 4 + 3] = floatBitsToUint(rand.x * 7.13 + rand.y * 3.7);
+}

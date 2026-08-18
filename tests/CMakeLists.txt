@@ -36,6 +36,9 @@ vge_compile_shaders(VGE_TEST_SHADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/terrain.task
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/terrain.mesh
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/terrain_gbuffer.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/veg_cull.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/veg.vert
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/veg.frag
 )
 
 add_executable(vge_tests
@@ -59,6 +62,7 @@ add_executable(vge_tests
     vsm_tests.cpp
     cloud_tests.cpp
     terrain_tests.cpp
+    veg_tests.cpp
     ${VGE_TEST_SHADERS}
 )
 target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render doctest::doctest vge_warnings)
