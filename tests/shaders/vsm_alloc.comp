@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// VSM page allocation (Plan §6.1): one thread per virtual page. Pages flagged
+// by the marking pass are bound to free physical pages (bump allocator over
+// the 32x32 physical cache) and appended to the render list the CPU reads
+// back to record the page rasterization draws. Already-resident pages just
+// have their request flag cleared; overflow stays requested for next frame.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 1) buffer DataBuf { uint data[]; } buffers[];
+
+layout(push_constant) uniform Push {
+    uint table_buf;    // page table, 128*128 uints
+    uint counters_buf; // [0] physical cursor, [1] render-list count
+    uint list_buf;     // render list entries: page_index | (physical << 16)
+} push;
+
+const uint kNeeded = 0x80000000u;
+const uint kMapped = 0x40000000u;
+
+void main() {
+    const uint page = gl_GlobalInvocationID.x;
+    if (page >= 16384u) { // vsm_page_count
+        return;
+    }
+    const uint entry = buffers[nonuniformEXT(push.table_buf)].data[page];
+    if ((entry & kNeeded) == 0u) {
+        return;
+    }
+    if ((entry & kMapped) != 0u) {
+        // Already resident: clear this frame's request flag, keep the mapping.
+        buffers[nonuniformEXT(push.table_buf)].data[page] = entry & ~kNeeded;
+        return;
+    }
+    const uint phys = atomicAdd(buffers[nonuniformEXT(push.counters_buf)].data[0], 1u);
+    if (phys >= 1024u) { // vsm_physical_page_count: cache full, retry next frame
+        return;
+    }
+    const uint slot = atomicAdd(buffers[nonuniformEXT(push.counters_buf)].data[1], 1u);
+    buffers[nonuniformEXT(push.list_buf)].data[slot] = page | (phys << 16);
+    buffers[nonuniformEXT(push.table_buf)].data[page] = kMapped | phys;
+}

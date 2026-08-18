@@ -26,6 +26,11 @@ vge_compile_shaders(VGE_TEST_SHADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_transmittance.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky_view.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/sky.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fog_volume.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fog_apply.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_mark.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_alloc.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vsm_lighting.frag
 )
 
 add_executable(vge_tests
@@ -45,6 +50,8 @@ add_executable(vge_tests
     particle_tests.cpp
     upsample_tests.cpp
     sky_tests.cpp
+    fog_tests.cpp
+    vsm_tests.cpp
     ${VGE_TEST_SHADERS}
 )
 target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render doctest::doctest vge_warnings)

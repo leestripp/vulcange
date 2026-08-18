@@ -4,6 +4,7 @@ add_library(vge_render STATIC
     src/meshlet.cpp
     src/hiz.cpp
     src/csm.cpp
+    src/vsm.cpp
     src/meshlet_lod.cpp
 )
 add_library(vge::render ALIAS vge_render)
