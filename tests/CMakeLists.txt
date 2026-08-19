@@ -72,10 +72,22 @@ add_executable(vge_tests
     weather_tests.cpp
     physics_tests.cpp
     anim_tests.cpp
+    gltf_tests.cpp
+    anim_tests.cpp
     ${VGE_TEST_SHADERS}
 )
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim doctest::doctest vge_warnings)
-target_compile_definitions(vge_tests PRIVATE VGE_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset doctest::doctest vge_warnings)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(VGE_ASSET_DIR "${CMAKE_BINARY_DIR}/assets")
+add_custom_command(
+    OUTPUT "${VGE_ASSET_DIR}/arm.glb"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${VGE_ASSET_DIR}"
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/assets/make_arm_glb.py "${VGE_ASSET_DIR}/arm.glb"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/make_arm_glb.py
+    VERBATIM)
+add_custom_target(vge_test_assets DEPENDS "${VGE_ASSET_DIR}/arm.glb")
+add_dependencies(vge_tests vge_test_assets)
+target_compile_definitions(vge_tests PRIVATE VGE_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders" VGE_ASSET_DIR="${VGE_ASSET_DIR}")
 
 include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)
 

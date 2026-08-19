@@ -59,6 +59,17 @@ get_target_property(JOLT_INCLUDE_DIRS Jolt INTERFACE_INCLUDE_DIRECTORIES)
 set_target_properties(Jolt PROPERTIES
     INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${JOLT_INCLUDE_DIRS}")
 
+# ---- Third-party: fastgltf (Plan §12/§13 glTF 2.0 scene import) ----
+FetchContent_Declare(fastgltf
+    GIT_REPOSITORY https://github.com/spnda/fastgltf.git
+    GIT_TAG        v0.9.0
+    GIT_SHALLOW    TRUE)
+set(FASTGLTF_COMPILE_AS_CPP20 ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(fastgltf)
+get_target_property(FASTGLTF_INCLUDE_DIRS fastgltf INTERFACE_INCLUDE_DIRECTORIES)
+set_target_properties(fastgltf PROPERTIES
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FASTGLTF_INCLUDE_DIRS}")
+
 add_subdirectory(engine/math)
 add_subdirectory(engine/async)
 add_subdirectory(engine/platform)
@@ -66,6 +77,7 @@ add_subdirectory(engine/gpu)
 add_subdirectory(engine/render)
 add_subdirectory(engine/physics)
 add_subdirectory(engine/anim)
+add_subdirectory(engine/asset)
 
 if(VGE_BUILD_APP)
     add_subdirectory(app)
