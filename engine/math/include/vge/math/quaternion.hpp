@@ -61,15 +61,18 @@ struct Quaternion {
         return m;
     }
 
-    // Normalized linear interpolation (shortest path).
-    [[nodiscard]] constexpr Quaternion nlerp(const Quaternion& o, float t) const noexcept {
+    // Normalized linear interpolation (shortest path). Not constexpr: the
+    // result is normalized (a non-unit result would scale-transform in
+    // to_matrix — a Phase 1 bug found by the §10 animation tests).
+    [[nodiscard]] Quaternion nlerp(const Quaternion& o, float t) const noexcept {
         const float sign = (x * o.x + y * o.y + z * o.z + w * o.w) < 0.0F ? -1.0F : 1.0F;
-        return {
+        return Quaternion{
             x + (o.x * sign - x) * t,
             y + (o.y * sign - y) * t,
             z + (o.z * sign - z) * t,
             w + (o.w * sign - w) * t,
-        };
+        }
+            .normalized();
     }
 };
 

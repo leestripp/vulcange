@@ -1,0 +1,74 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// GPU compute skinning (Plan §10.1/§10.2): Linear Blend Skinning over the
+// matrix palette produced by vge::anim::evaluate_pose. Reads bind-pose
+// vertices (8 floats: pos, normal, uv) + skin attributes (4 bone indices +
+// 4 weights) and writes skinned vertices in the same 8-float layout, which
+// the skinned vertex shader then pulls for the deferred G-Buffer pass.
+// Dual-quaternion skinning (§10.2, candy-wrapper artifact) is a roadmap
+// upgrade over this LBS baseline.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 1) readonly buffer DataBuf { uint data[]; } buffers[];
+layout(set = 0, binding = 1) buffer RWBuf { uint data[]; } rw_buffers[];
+
+layout(push_constant) uniform Push {
+    uint bind_vert_buf; // 8 floats per vertex (pos, normal, uv)
+    uint skin_attr_buf; // 8 uints per vertex (4 indices, 4 weight bits)
+    uint palette_buf;   // 16 floats per bone (column-major mat4)
+    uint out_vert_buf;  // 8 floats per vertex (skinned)
+    uint vertex_count;
+} push;
+
+float read_float(uint buf, uint i) {
+    return uintBitsToFloat(buffers[nonuniformEXT(buf)].data[i]);
+}
+
+mat4 read_matrix(uint buf, uint bone) {
+    mat4 m;
+    for (uint i = 0; i < 16; ++i) {
+        m[i / 4][i % 4] = read_float(buf, bone * 16 + i);
+    }
+    return m;
+}
+
+void main() {
+    const uint vi = gl_GlobalInvocationID.x;
+    if (vi >= push.vertex_count) {
+        return;
+    }
+    const uint base = vi * 8;
+    const vec3 pos = vec3(read_float(push.bind_vert_buf, base + 0),
+                          read_float(push.bind_vert_buf, base + 1),
+                          read_float(push.bind_vert_buf, base + 2));
+    const vec3 nrm = vec3(read_float(push.bind_vert_buf, base + 3),
+                          read_float(push.bind_vert_buf, base + 4),
+                          read_float(push.bind_vert_buf, base + 5));
+
+    const uint sb = nonuniformEXT(push.skin_attr_buf);
+    vec4 skinned_pos = vec4(0.0);
+    vec3 skinned_nrm = vec3(0.0);
+    for (uint k = 0; k < 4; ++k) {
+        const uint bone = buffers[sb].data[base + k];
+        const float w = uintBitsToFloat(buffers[sb].data[base + 4 + k]);
+        if (w <= 0.0) {
+            continue;
+        }
+        const mat4 m = read_matrix(push.palette_buf, bone);
+        skinned_pos += w * (m * vec4(pos, 1.0));
+        skinned_nrm += w * (mat3(m) * nrm);
+    }
+
+    const uint ob = nonuniformEXT(push.out_vert_buf);
+    rw_buffers[ob].data[base + 0] = floatBitsToUint(skinned_pos.x);
+    rw_buffers[ob].data[base + 1] = floatBitsToUint(skinned_pos.y);
+    rw_buffers[ob].data[base + 2] = floatBitsToUint(skinned_pos.z);
+    const vec3 n = normalize(skinned_nrm);
+    rw_buffers[ob].data[base + 3] = floatBitsToUint(n.x);
+    rw_buffers[ob].data[base + 4] = floatBitsToUint(n.y);
+    rw_buffers[ob].data[base + 5] = floatBitsToUint(n.z);
+    rw_buffers[ob].data[base + 6] = buffers[nonuniformEXT(push.bind_vert_buf)].data[base + 6];
+    rw_buffers[ob].data[base + 7] = buffers[nonuniformEXT(push.bind_vert_buf)].data[base + 7];
+}

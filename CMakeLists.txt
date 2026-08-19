@@ -65,6 +65,7 @@ add_subdirectory(engine/platform)
 add_subdirectory(engine/gpu)
 add_subdirectory(engine/render)
 add_subdirectory(engine/physics)
+add_subdirectory(engine/anim)
 
 if(VGE_BUILD_APP)
     add_subdirectory(app)

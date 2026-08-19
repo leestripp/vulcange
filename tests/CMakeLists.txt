@@ -43,6 +43,8 @@ vge_compile_shaders(VGE_TEST_SHADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather_stats.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/skinning.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/skinned.vert
 )
 
 add_executable(vge_tests
@@ -69,9 +71,10 @@ add_executable(vge_tests
     veg_tests.cpp
     weather_tests.cpp
     physics_tests.cpp
+    anim_tests.cpp
     ${VGE_TEST_SHADERS}
 )
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics doctest::doctest vge_warnings)
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim doctest::doctest vge_warnings)
 target_compile_definitions(vge_tests PRIVATE VGE_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 
 include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)
