@@ -92,6 +92,13 @@ foreach(tgt msdfgen msdfgen-ext)
     endif()
 endforeach()
 
+# ---- Third-party: miniaudio (Plan §14.1 spatial audio) ----
+FetchContent_Declare(miniaudio
+    GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+    GIT_TAG        0.11.22
+    GIT_SHALLOW    TRUE)
+FetchContent_MakeAvailable(miniaudio)
+
 add_subdirectory(engine/math)
 add_subdirectory(engine/async)
 add_subdirectory(engine/platform)
@@ -101,6 +108,7 @@ add_subdirectory(engine/physics)
 add_subdirectory(engine/anim)
 add_subdirectory(engine/asset)
 add_subdirectory(engine/ui)
+add_subdirectory(engine/audio)
 
 if(VGE_BUILD_APP)
     add_subdirectory(app)

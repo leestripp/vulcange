@@ -76,10 +76,11 @@ add_executable(vge_tests
     anim_tests.cpp
     gltf_tests.cpp
     ui_tests.cpp
+    audio_tests.cpp
     anim_tests.cpp
     ${VGE_TEST_SHADERS}
 )
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui doctest::doctest vge_warnings)
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui vge::audio doctest::doctest vge_warnings)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(VGE_ASSET_DIR "${CMAKE_BINARY_DIR}/assets")
 add_custom_command(

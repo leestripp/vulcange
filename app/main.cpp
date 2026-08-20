@@ -24,6 +24,7 @@
 #include <vge/render/bindless_table.hpp>
 #include <vge/render/csm.hpp>
 #include <vge/ui/ui.hpp>
+#include <vge/audio/audio.hpp>
 #include <vge/render/frame_graph.hpp>
 #include <vge/render/meshlet.hpp>
 
@@ -228,6 +229,33 @@ int main() {
     characters.push_back(load_character("BrainStem/BrainStem.glb", 0,
                                         trs({2.3F, 0.0F, 0.1F, 0}, -0.5F, 1.0F),
                                         1.0F, 0.8F, "BrainStem"));
+
+    // ---- Spatial audio (Plan §14): optional; silent when no device ----
+    std::optional<audio::Engine> audio_eng;
+    if (auto eng = audio::Engine::create({}); eng.has_value()) {
+        audio_eng.emplace(std::move(*eng));
+    } else {
+        std::println(stderr, "audio unavailable ({}); continuing silent", eng.error().message);
+    }
+    const auto hum_clip = audio::Clip::sine(180.0F, 2.0F); // robot hum
+    const auto pad_clip = audio::Clip::sine(70.0F, 3.0F);  // ambience bed
+    std::optional<audio::Voice> hum_voice;
+    std::optional<audio::Voice> pad_voice;
+    if (audio_eng) {
+        if (auto v = audio_eng->play(hum_clip,
+                                     {.position = {.x = 2.3F, .y = 1.0F, .z = 0.1F},
+                                      .bus = audio::Bus::sfx, .looping = true, .gain = 0.10F});
+            v.has_value()) {
+            hum_voice.emplace(std::move(*v));
+        }
+        if (auto v = audio_eng->play(pad_clip,
+                                     {.bus = audio::Bus::music, .looping = true,
+                                      .spatial = false, .gain = 0.05F});
+            v.has_value()) {
+            pad_voice.emplace(std::move(*v));
+        }
+        std::println("audio: {} Hz x{} ch", audio_eng->sample_rate(), audio_eng->channels());
+    }
 
     // ---- Ground plane (meshlet path) ----
     const float h = 15.0F;
@@ -638,7 +666,9 @@ int main() {
                 std::format("{:.1f} fps ({:.2f} ms) - Fox | CesiumMan | BrainStem",
                             fps_ema, 1000.0F / fps_ema);
             ui::layout_text(*atlas_result, stats, 24.0F, 74.0F, 20.0F, hud_quads);
-            ui::layout_text(*atlas_result, "CPU pose eval -> GPU compute skinning",
+            ui::layout_text(*atlas_result,
+                            audio_eng ? "CPU pose eval -> GPU compute skinning | audio on"
+                                      : "CPU pose eval -> GPU compute skinning | audio off",
                             24.0F, static_cast<float>(extent.height) - 20.0F, 18.0F,
                             hud_quads);
             hud_quads.resize(std::min(hud_quads.size(), hud_max_quads));
@@ -656,6 +686,13 @@ int main() {
         const math::Matrix4x4 proj = math::Matrix4x4::perspective_vulkan(
             1.0472F, static_cast<float>(extent.width) / static_cast<float>(extent.height), 0.1F);
         const math::Matrix4x4 vp = proj * view;
+
+        if (audio_eng) {
+            const math::Vector4 fwd = (math::Vector4{0, 0.9F, 0, 0} - eye).normalized3();
+            audio_eng->set_listener({.x = eye.x, .y = eye.y, .z = eye.z},
+                                    {.x = fwd.x, .y = fwd.y, .z = fwd.z}, {.x = 0, .y = 1, .z = 0});
+            audio_eng->update(dt, false);
+        }
 
         FrameUBO ubo{};
         ubo.view = view;
