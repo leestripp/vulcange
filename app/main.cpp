@@ -23,6 +23,7 @@
 #include <vge/platform/window.hpp>
 #include <vge/render/bindless_table.hpp>
 #include <vge/render/csm.hpp>
+#include <vge/ui/ui.hpp>
 #include <vge/render/frame_graph.hpp>
 #include <vge/render/meshlet.hpp>
 
@@ -334,15 +335,9 @@ int main() {
         std::println("screenshot written to {}", path);
     };
 
-    auto solid_texture = [&](std::uint8_t r, std::uint8_t g, std::uint8_t b, const char* name) {
-        std::vector<std::byte> px(4 * 4 * 4);
-        for (std::size_t i = 0; i < 16; ++i) {
-            px[i * 4 + 0] = std::byte{r};
-            px[i * 4 + 1] = std::byte{g};
-            px[i * 4 + 2] = std::byte{b};
-            px[i * 4 + 3] = std::byte{255};
-        }
-        auto img = gpu::Image::create(*alloc, {.width = 4, .height = 4,
+    auto upload_rgba8 = [&](std::uint32_t w, std::uint32_t h, std::span<const std::byte> px,
+                            const char* name) {
+        auto img = gpu::Image::create(*alloc, {.width = w, .height = h,
                                                .format = VK_FORMAT_R8G8B8A8_UNORM,
                                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -368,7 +363,8 @@ int main() {
                                         .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b0};
             vkCmdPipelineBarrier2(cmd, &dep0);
             const VkBufferImageCopy region{
-                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}};
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .imageExtent = {w, h, 1}};
             vkCmdCopyBufferToImage(cmd, staging->handle(), img->handle(),
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             const VkImageMemoryBarrier2 b1{
@@ -390,10 +386,44 @@ int main() {
         return std::move(*img);
     };
 
+    auto solid_texture = [&](std::uint8_t r, std::uint8_t g, std::uint8_t b, const char* name) {
+        std::vector<std::byte> px(4 * 4 * 4);
+        for (std::size_t i = 0; i < 16; ++i) {
+            px[i * 4 + 0] = std::byte{r};
+            px[i * 4 + 1] = std::byte{g};
+            px[i * 4 + 2] = std::byte{b};
+            px[i * 4 + 3] = std::byte{255};
+        }
+        return upload_rgba8(4, 4, px, name);
+    };
+
     auto ground_tex = solid_texture(96, 128, 82, "ground_green");
     auto fox_tex = solid_texture(206, 120, 52, "fox_orange");
     auto cesium_tex = solid_texture(120, 140, 180, "cesium_blue");
     auto brain_tex = solid_texture(150, 168, 140, "brainstem_sage");
+
+    // ---- HUD: MSDF font atlas + dynamic quad batch (Plan §15) ----
+    auto atlas_result = ui::build_font_atlas("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    const bool hud_enabled = atlas_result.has_value();
+    if (!hud_enabled) {
+        std::println(stderr, "HUD disabled: font atlas failed: {}", atlas_result.error());
+    }
+    std::optional<gpu::Image> atlas_tex;
+    if (hud_enabled) {
+        auto img = upload_rgba8(atlas_result->width, atlas_result->height,
+                                atlas_result->pixels, "msdf_atlas");
+        atlas_tex.emplace(std::move(img));
+    }
+    constexpr std::size_t hud_max_quads = 512;
+    auto hud_quad_buf = gpu::Buffer::create(
+        *alloc, {.size = hud_max_quads * 12 * sizeof(float),
+                 .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 .host_visible = true, .debug_name = "hud_quads"});
+    if (!hud_quad_buf) {
+        std::println(stderr, "HUD quad buffer failed");
+        return 1;
+    }
+    std::vector<ui::UiQuad> hud_quads;
 
     const VkSamplerCreateInfo sampler_ci{
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -425,6 +455,8 @@ int main() {
     auto fullscreen_vs = load_module("fullscreen.vert.spv");
     auto lighting_fs = load_module("lighting.frag.spv");
     auto present_fs = load_module("present.frag.spv");
+    auto ui_vs = load_module("ui.vert.spv");
+    auto ui_fs = load_module("ui_msdf.frag.spv");
 
     const VkPushConstantRange meshlet_push_range{
         .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT |
@@ -439,6 +471,9 @@ int main() {
         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = sizeof(LightingPush)};
     const VkPushConstantRange present_push_range{
         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 4};
+    const VkPushConstantRange ui_push_range{
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        .offset = 0, .size = 16};
 
     auto skinning_pipeline = gpu::ComputePipeline::create(
         *dev, {.shader = &skinning_cs,
@@ -497,9 +532,17 @@ int main() {
                .color_formats = {sc->format()},
                .cull_mode = VK_CULL_MODE_NONE,
                .debug_name = "present"});
+    auto ui_pipeline = gpu::GraphicsPipeline::create(
+        *dev, {.vertex = &ui_vs, .fragment = &ui_fs,
+               .set_layouts = {bindless->layout()},
+               .push_constant_ranges = {ui_push_range},
+               .color_formats = {sc->format()},
+               .cull_mode = VK_CULL_MODE_NONE,
+               .blend = gpu::BlendMode::alpha,
+               .debug_name = "hud_ui"});
     if (!skinning_pipeline || !prepass_pipeline || !skinned_prepass_pipeline ||
         !gbuffer_pipeline || !skinned_pipeline ||
-        !lighting_pipeline || !present_pipeline) {
+        !lighting_pipeline || !present_pipeline || !ui_pipeline) {
         std::println(stderr, "pipeline creation failed");
         return 1;
     }
@@ -518,6 +561,8 @@ int main() {
     render::FrameGraph fg;
 
     LightingPush lighting_push{};
+    std::uint32_t hud_quad_buf_idx = 0;
+    std::uint32_t hud_atlas_idx = 0;
     std::uint32_t ground_tex_index = 0;
     std::uint32_t scene_tex_index = 0;
 
@@ -568,6 +613,8 @@ int main() {
 
     std::println("rendering — close the window or press ESC to quit");
     const auto t0 = std::chrono::steady_clock::now();
+    auto prev_frame = t0;
+    float fps_ema = 60.0F;
     std::uint64_t frame_number = 0;
 
     while (!win->should_close()) {
@@ -576,8 +623,30 @@ int main() {
             break;
         }
 
-        const float t =
-            std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
+        const auto frame_now = std::chrono::steady_clock::now();
+        const float t = std::chrono::duration<float>(frame_now - t0).count();
+        const float dt = std::chrono::duration<float>(frame_now - prev_frame).count();
+        prev_frame = frame_now;
+        if (dt > 0.0F) fps_ema = fps_ema * 0.95F + (1.0F / dt) * 0.05F;
+
+        // Rebuild the HUD quad batch (FPS + captions) and upload it.
+        if (hud_enabled) {
+            hud_quads.clear();
+            ui::layout_text(*atlas_result, "vulcanGE - Phase 4: skinned glTF showcase",
+                            24.0F, 44.0F, 30.0F, hud_quads);
+            const std::string stats =
+                std::format("{:.1f} fps ({:.2f} ms) - Fox | CesiumMan | BrainStem",
+                            fps_ema, 1000.0F / fps_ema);
+            ui::layout_text(*atlas_result, stats, 24.0F, 74.0F, 20.0F, hud_quads);
+            ui::layout_text(*atlas_result, "CPU pose eval -> GPU compute skinning",
+                            24.0F, static_cast<float>(extent.height) - 20.0F, 18.0F,
+                            hud_quads);
+            hud_quads.resize(std::min(hud_quads.size(), hud_max_quads));
+            (void)hud_quad_buf->write(
+                std::span<const std::byte>(
+                    reinterpret_cast<const std::byte*>(hud_quads.data()),
+                    hud_quads.size() * sizeof(ui::UiQuad)));
+        }
 
         // Orbiting camera.
         const float angle = t * 0.22F;
@@ -778,6 +847,31 @@ int main() {
                                                     &idx);
                                  vkCmdDraw(ctx.cmd, 3, 1, 0, 0);
                              });
+        // Pass 6: HUD text (MSDF batch, alpha-blended over the backbuffer).
+        if (hud_enabled && !hud_quads.empty()) {
+            const render::Attachment hud_att{.texture = backbuffer,
+                                             .load_op = VK_ATTACHMENT_LOAD_OP_LOAD};
+            fg.add_graphics_pass("hud", {}, {&hud_att, 1}, std::nullopt,
+                                 [&](const render::PassContext& ctx) {
+                                     set_viewport_scissor(ctx.cmd, extent);
+                                     vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                       ui_pipeline->handle());
+                                     const VkDescriptorSet set = bindless->set();
+                                     vkCmdBindDescriptorSets(ctx.cmd,
+                                                             VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                             ui_pipeline->layout(), 0, 1, &set, 0,
+                                                             nullptr);
+                                     const std::uint32_t push[4] = {hud_quad_buf_idx, extent.width,
+                                                                    extent.height, hud_atlas_idx};
+                                     vkCmdPushConstants(ctx.cmd, ui_pipeline->layout(),
+                                                        VK_SHADER_STAGE_VERTEX_BIT |
+                                                            VK_SHADER_STAGE_FRAGMENT_BIT,
+                                                        0, sizeof(push), push);
+                                     vkCmdDraw(ctx.cmd,
+                                               static_cast<std::uint32_t>(hud_quads.size()) * 6, 1,
+                                               0, 0);
+                                 });
+        }
         fg.present(backbuffer);
 
         auto compiled = fg.compile(*alloc);
@@ -828,6 +922,8 @@ int main() {
         lighting_push.shadow_idx = invalid_index; // CSM off in this demo
         lighting_push.light_buf = invalid_index;
         lighting_push.cluster_buf = invalid_index;
+        hud_quad_buf_idx = reg_buf(hud_quad_buf->handle(), VK_WHOLE_SIZE);
+        if (hud_enabled) hud_atlas_idx = reg_tex(atlas_tex->view());
         lighting_push.lights_buf = invalid_index;
         lighting_push.light_count = 0;
         bindless->bind_frame_ubo(frame_ubo->handle(), sizeof(FrameUBO));
