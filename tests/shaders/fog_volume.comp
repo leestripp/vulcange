@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Volumetric fog volume build (Plan §6.4): frustum-aligned froxel grid
+// (16x9x24, log-z — same distribution as the clustered light grid) in a
+// storage buffer: 4 uints per froxel {in_scatter.rgb, extinction} as float
+// bits. Density follows a height falloff above the fog floor; in-scatter is
+// sun light through an isotropic phase (HG + CSM shadowing are refinements).
+
+layout(local_size_x = 4, local_size_y = 3, local_size_z = 8) in;
+
+layout(set = 0, binding = 0) uniform Frame {
+    mat4 view;
+    mat4 proj;
+    vec4 light_dir;
+    vec4 camera_pos;
+    vec4 frustum_planes[6];
+    mat4 inv_view_proj;
+} ubo;
+
+layout(set = 0, binding = 1) buffer DataBuf { uint data[]; } buffers[];
+
+layout(push_constant) uniform Push {
+    uint volume_buf;
+    float density;     // base density at the fog floor (1/m)
+    float fog_y;       // height of the fog floor (world y)
+    float falloff;     // density falloff rate above the floor (1/m)
+    float z_near;
+    float z_far;
+    uint full_w;
+    uint full_h;
+    vec3 sun_color;
+    uint pad0;
+} push;
+
+const ivec3 kGrid = ivec3(16, 9, 24);
+
+float slice_dist(int k) {
+    return push.z_near * pow(push.z_far / push.z_near, float(k) / float(kGrid.z));
+}
+
+void main() {
+    const ivec3 froxel = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(froxel, kGrid))) {
+        return;
+    }
+    // Froxel center: tile center in ndc, geometric-mean slice distance.
+    const vec2 ndc = (vec2(froxel.xy) + 0.5) / vec2(kGrid.xy) * 2.0 - 1.0;
+    const float dist = sqrt(slice_dist(froxel.z) * slice_dist(froxel.z + 1));
+    const vec3 pos_view = vec3(ndc.x * dist / ubo.proj[0][0],
+                               ndc.y * dist / ubo.proj[1][1], -dist);
+    const vec3 world = (inverse(ubo.view) * vec4(pos_view, 1.0)).xyz;
+
+    // Height fog: full density at the floor, exponential falloff above.
+    const float d = push.density * exp(-max(world.y - push.fog_y, 0.0) * push.falloff);
+
+    const float phase = 1.0 / (4.0 * 3.14159265);
+    const vec3 in_scatter = d * push.sun_color * phase;
+
+    const uint vb = nonuniformEXT(push.volume_buf);
+    const uint cell = (uint(froxel.z) * uint(kGrid.y) + uint(froxel.y)) * uint(kGrid.x) +
+                      uint(froxel.x);
+    buffers[vb].data[cell * 4 + 0] = floatBitsToUint(in_scatter.r);
+    buffers[vb].data[cell * 4 + 1] = floatBitsToUint(in_scatter.g);
+    buffers[vb].data[cell * 4 + 2] = floatBitsToUint(in_scatter.b);
+    buffers[vb].data[cell * 4 + 3] = floatBitsToUint(d);
+}

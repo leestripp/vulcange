@@ -70,6 +70,28 @@ get_target_property(FASTGLTF_INCLUDE_DIRS fastgltf INTERFACE_INCLUDE_DIRECTORIES
 set_target_properties(fastgltf PROPERTIES
     INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${FASTGLTF_INCLUDE_DIRS}")
 
+# ---- Third-party: msdfgen (Plan §15.2 MSDF text) ----
+FetchContent_Declare(msdfgen
+    GIT_REPOSITORY https://github.com/Chlumsky/msdfgen.git
+    GIT_TAG        v1.12
+    GIT_SHALLOW    TRUE)
+set(MSDFGEN_USE_VCPKG OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_USE_SKIA OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_STANDALONE OFF CACHE BOOL "" FORCE)
+set(MSDFGEN_DISABLE_SVG ON CACHE BOOL "" FORCE)
+set(MSDFGEN_DISABLE_PNG ON CACHE BOOL "" FORCE)
+set(MSDFGEN_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(msdfgen)
+foreach(tgt msdfgen msdfgen-ext)
+    if(TARGET ${tgt})
+        get_target_property(_inc ${tgt} INTERFACE_INCLUDE_DIRECTORIES)
+        if(_inc)
+            set_target_properties(${tgt} PROPERTIES
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_inc}")
+        endif()
+    endif()
+endforeach()
+
 add_subdirectory(engine/math)
 add_subdirectory(engine/async)
 add_subdirectory(engine/platform)
@@ -78,6 +100,7 @@ add_subdirectory(engine/render)
 add_subdirectory(engine/physics)
 add_subdirectory(engine/anim)
 add_subdirectory(engine/asset)
+add_subdirectory(engine/ui)
 
 if(VGE_BUILD_APP)
     add_subdirectory(app)

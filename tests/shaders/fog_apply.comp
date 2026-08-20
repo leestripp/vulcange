@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Volumetric fog apply (Plan §6.4): per-pixel march through the froxel
+// volume (storage buffer) up to the scene depth, accumulating transmittance
+// and in-scattered light; composites scene * T + fog.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform Frame {
+    mat4 view;
+    mat4 proj;
+    vec4 light_dir;
+    vec4 camera_pos;
+    vec4 frustum_planes[6];
+    mat4 inv_view_proj;
+} ubo;
+
+layout(set = 0, binding = 1) readonly buffer DataBuf { uint data[]; } buffers[];
+layout(set = 0, binding = 2) uniform sampler2D textures[];
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D storage_images[];
+
+layout(push_constant) uniform Push {
+    uint scene_tex;
+    uint depth_tex;
+    uint volume_buf;
+    uint dst_img;
+    float z_near;
+    float z_far;
+    float fog_max_dist;
+    uint full_w;
+    uint full_h;
+} push;
+
+const ivec3 kGrid = ivec3(16, 9, 24);
+const int kSteps = 24; // one step per froxel slice
+
+float slice_dist(int k) {
+    return push.z_near * pow(push.z_far / push.z_near, float(k) / float(kGrid.z));
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    const vec4 scene = texelFetch(textures[nonuniformEXT(push.scene_tex)], px, 0);
+    const float depth = texelFetch(textures[nonuniformEXT(push.depth_tex)], px, 0).r;
+
+    // March distance: scene depth, or the fog far cap for the background.
+    float dist = push.fog_max_dist;
+    if (depth > 1e-6) {
+        dist = min(ubo.proj[3][2] / depth, push.fog_max_dist);
+    }
+
+    const uint vb = nonuniformEXT(push.volume_buf);
+    const ivec2 tile = min(px * kGrid.xy / ivec2(int(push.full_w), int(push.full_h)),
+                           kGrid.xy - 1);
+
+    vec3 fog_light = vec3(0.0);
+    float transmittance = 1.0;
+    for (int k = 0; k < kSteps; ++k) {
+        const float s0 = slice_dist(k);
+        const float s1 = min(slice_dist(k + 1), dist);
+        if (s1 <= s0) {
+            break;
+        }
+        const uint cell = (uint(k) * uint(kGrid.y) + uint(tile.y)) * uint(kGrid.x) +
+                          uint(tile.x);
+        const vec3 in_scatter = vec3(uintBitsToFloat(buffers[vb].data[cell * 4 + 0]),
+                                     uintBitsToFloat(buffers[vb].data[cell * 4 + 1]),
+                                     uintBitsToFloat(buffers[vb].data[cell * 4 + 2]));
+        const float extinction = uintBitsToFloat(buffers[vb].data[cell * 4 + 3]);
+        const float seg = s1 - s0;
+        fog_light += transmittance * in_scatter * seg;
+        transmittance *= exp(-extinction * seg);
+    }
+
+    const vec3 out_rgb = scene.rgb * transmittance + fog_light;
+    imageStore(storage_images[nonuniformEXT(push.dst_img)], px, vec4(out_rgb, 1.0));
+}

@@ -41,6 +41,8 @@ vge_compile_shaders(VGE_TEST_SHADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/veg.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather_sim.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather_stats.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui.vert
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_msdf.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/weather.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/skinning.comp
@@ -73,10 +75,11 @@ add_executable(vge_tests
     physics_tests.cpp
     anim_tests.cpp
     gltf_tests.cpp
+    ui_tests.cpp
     anim_tests.cpp
     ${VGE_TEST_SHADERS}
 )
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset doctest::doctest vge_warnings)
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui doctest::doctest vge_warnings)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(VGE_ASSET_DIR "${CMAKE_BINARY_DIR}/assets")
 add_custom_command(
