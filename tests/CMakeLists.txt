@@ -77,12 +77,27 @@ add_executable(vge_tests
     gltf_tests.cpp
     ui_tests.cpp
     audio_tests.cpp
+    plugin_tests.cpp
     anim_tests.cpp
     ${VGE_TEST_SHADERS}
 )
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui vge::audio doctest::doctest vge_warnings)
+# Test plugins for the hot-reload suite (§17): real .so modules loaded via
+# dlopen by plugin_tests.
+foreach(p echo_v1 echo_v2 bad_version)
+    add_library(test_plugin_${p} MODULE plugins/${p}.cpp)
+    target_include_directories(test_plugin_${p} PRIVATE ${CMAKE_SOURCE_DIR}/engine/plugin/include)
+    target_compile_features(test_plugin_${p} PRIVATE cxx_std_23)
+    set_target_properties(test_plugin_${p} PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "${p}"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins")
+endforeach()
+add_dependencies(vge_tests test_plugin_echo_v1 test_plugin_echo_v2 test_plugin_bad_version)
+
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui vge::audio vge::plugin doctest::doctest vge_warnings)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(VGE_ASSET_DIR "${CMAKE_BINARY_DIR}/assets")
+target_compile_definitions(vge_tests PRIVATE VGE_TEST_PLUGIN_DIR="${CMAKE_CURRENT_BINARY_DIR}/plugins")
 add_custom_command(
     OUTPUT "${VGE_ASSET_DIR}/arm.glb"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${VGE_ASSET_DIR}"

@@ -109,6 +109,7 @@ add_subdirectory(engine/anim)
 add_subdirectory(engine/asset)
 add_subdirectory(engine/ui)
 add_subdirectory(engine/audio)
+add_subdirectory(engine/plugin)
 
 if(VGE_BUILD_APP)
     add_subdirectory(app)
