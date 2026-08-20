@@ -25,6 +25,7 @@
 #include <vge/render/csm.hpp>
 #include <vge/ui/ui.hpp>
 #include <vge/audio/audio.hpp>
+#include <vge/config/config.hpp>
 #include <vge/render/frame_graph.hpp>
 #include <vge/render/meshlet.hpp>
 
@@ -155,8 +156,7 @@ int main() {
     auto alloc = gpu::Allocator::create(*inst, *dev);
     if (!alloc) return 1;
 
-    const bool want_shot = std::getenv("VGE_SHOT_FRAME") != nullptr;
-    const VkImageUsageFlags sc_extra = want_shot ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0;
+    const VkImageUsageFlags sc_extra = VK_IMAGE_USAGE_TRANSFER_SRC_BIT; // screenshot hooks
     VkExtent2D extent = win->framebuffer_extent();
     auto sc = gpu::Swapchain::create(*dev, *surface, {.extent = extent, .extra_usage = sc_extra});
     if (!sc) return 1;
@@ -639,6 +639,78 @@ int main() {
         return e != nullptr ? e : "/tmp/vge_shot.ppm";
     }();
 
+    // ---- Dev console overlay (Plan §17.5 on the §15.2 MSDF HUD) ----
+    config::CvarRegistry cvars;
+    (void)cvars.register_float("cam_radius", 5.6, "orbit camera radius (m)",
+                               config::CvarFlag::archive, 1.5, 25.0);
+    (void)cvars.register_float("anim_speed", 1.0, "global animation timescale",
+                               config::CvarFlag::archive, 0.0, 4.0);
+    config::Console console(cvars);
+    bool console_open = std::getenv("VGE_CONSOLE_DEMO") != nullptr; // screenshot test hook
+    std::string console_input;
+    std::string shot_request; // queued by the console 'screenshot' command
+
+    struct ConsoleInputState {
+        bool* open;
+        std::string* input;
+        config::Console* console;
+    };
+    ConsoleInputState cis{&console_open, &console_input, &console};
+    glfwSetWindowUserPointer(win->handle(), &cis);
+    glfwSetCharCallback(win->handle(), [](GLFWwindow* w, unsigned int cp) {
+        const auto* s = static_cast<ConsoleInputState*>(glfwGetWindowUserPointer(w));
+        if (!*s->open) return;
+        if (cp >= 32 && cp <= 126) s->input->push_back(static_cast<char>(cp));
+    });
+    glfwSetKeyCallback(win->handle(), [](GLFWwindow* w, int key, int, int action, int) {
+        auto* s = static_cast<ConsoleInputState*>(glfwGetWindowUserPointer(w));
+        if (key == GLFW_KEY_GRAVE_ACCENT && action == GLFW_PRESS) {
+            *s->open = !*s->open;
+            return;
+        }
+        if (!*s->open || (action != GLFW_PRESS && action != GLFW_REPEAT)) return;
+        switch (key) {
+        case GLFW_KEY_ENTER:
+            s->console->exec(*s->input);
+            s->input->clear();
+            break;
+        case GLFW_KEY_BACKSPACE:
+            if (!s->input->empty()) s->input->pop_back();
+            break;
+        case GLFW_KEY_TAB: {
+            const auto matches = s->console->complete(*s->input);
+            if (matches.size() == 1) {
+                *s->input = matches[0] + " ";
+            } else if (!matches.empty()) {
+                std::string line;
+                for (const auto& m : matches) line += m + "  ";
+                s->console->print(line);
+            }
+            break;
+        }
+        case GLFW_KEY_ESCAPE:
+            *s->open = false;
+            break;
+        default:
+            break;
+        }
+    });
+
+    (void)console.register_command("screenshot", "screenshot [path] - dump backbuffer to PPM",
+                                   [&](std::span<const std::string> args, config::Console& con) {
+                                       shot_request =
+                                           args.empty() ? "/tmp/vge_console_shot.ppm" : args[0];
+                                       con.print("screenshot queued: " + shot_request);
+                                   });
+    (void)console.register_command("quit", "close the window",
+                                   [&](std::span<const std::string>, config::Console&) {
+                                       glfwSetWindowShouldClose(win->handle(), GLFW_TRUE);
+                                   });
+    if (console_open) { // test hook: leave something visible for screenshots
+        console.exec("cvarlist");
+        console_input = "cam_radius 3";
+    }
+
     std::println("rendering — close the window or press ESC to quit");
     const auto t0 = std::chrono::steady_clock::now();
     auto prev_frame = t0;
@@ -647,7 +719,7 @@ int main() {
 
     while (!win->should_close()) {
         platform::Window::poll_events();
-        if (glfwGetKey(win->handle(), GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+        if (!console_open && glfwGetKey(win->handle(), GLFW_KEY_ESCAPE) == GLFW_PRESS) {
             break;
         }
 
@@ -671,6 +743,34 @@ int main() {
                                       : "CPU pose eval -> GPU compute skinning | audio off",
                             24.0F, static_cast<float>(extent.height) - 20.0F, 18.0F,
                             hud_quads);
+            if (console_open) {
+                // Translucent panel over the top of the screen.
+                const float panel_h = static_cast<float>(extent.height) * 0.45F;
+                const auto& cell = atlas_result->glyphs[0]; // reserved solid cell
+                ui::UiQuad panel{};
+                panel.x1 = static_cast<float>(extent.width);
+                panel.y1 = panel_h;
+                panel.uv0[0] = cell.uv0[0] + 0.001F;
+                panel.uv0[1] = cell.uv0[1] + 0.001F;
+                panel.uv1[0] = cell.uv1[0] - 0.001F;
+                panel.uv1[1] = cell.uv1[1] - 0.001F;
+                panel.color[0] = 0.02F;
+                panel.color[1] = 0.03F;
+                panel.color[2] = 0.05F;
+                panel.color[3] = 0.85F;
+                hud_quads.push_back(panel);
+
+                // Input line at the panel bottom, log tail above it.
+                const std::string prompt = "] " + console_input + "_";
+                ui::layout_text(*atlas_result, prompt, 12.0F, panel_h - 12.0F, 17.0F,
+                                hud_quads);
+                const auto lines = console.log_lines();
+                float y = panel_h - 38.0F;
+                for (auto it = lines.rbegin(); it != lines.rend() && y > 24.0F; ++it) {
+                    ui::layout_text(*atlas_result, *it, 12.0F, y, 16.0F, hud_quads);
+                    y -= 20.0F;
+                }
+            }
             hud_quads.resize(std::min(hud_quads.size(), hud_max_quads));
             (void)hud_quad_buf->write(
                 std::span<const std::byte>(
@@ -679,8 +779,11 @@ int main() {
         }
 
         // Orbiting camera.
+        const float cam_radius = static_cast<float>(cvars.get_float("cam_radius", 5.6));
+        const float anim_speed = static_cast<float>(cvars.get_float("anim_speed", 1.0));
         const float angle = t * 0.22F;
-        const math::Vector4 eye{5.6F * std::sin(angle), 2.1F, 5.6F * std::cos(angle), 0};
+        const math::Vector4 eye{cam_radius * std::sin(angle), 2.1F,
+                                cam_radius * std::cos(angle), 0};
         const math::Matrix4x4 view =
             math::Matrix4x4::look_at_rh(eye, {0, 0.9F, 0, 0}, {0, 1, 0, 0});
         const math::Matrix4x4 proj = math::Matrix4x4::perspective_vulkan(
@@ -708,7 +811,8 @@ int main() {
 
         // CPU pose evaluation -> palette upload (per character).
         for (auto& c : characters) {
-            anim::evaluate_pose(c.scene.skeleton, c.scene.clip, t * c.speed + c.time_offset,
+            anim::evaluate_pose(c.scene.skeleton, c.scene.clip,
+                                t * anim_speed * c.speed + c.time_offset,
                                 c.pose);
             (void)c.palette_buf.write(std::span<const std::byte>(
                 reinterpret_cast<const std::byte*>(c.pose.data()),
@@ -1014,6 +1118,11 @@ int main() {
         if (shot_frame > 0 && frame_number == static_cast<std::uint64_t>(shot_frame)) {
             capture_screenshot(*alloc, sc->image(image_index), sc->format(), extent, shot_path);
             shot_frame = 0; // once
+        }
+        if (!shot_request.empty()) {
+            capture_screenshot(*alloc, sc->image(image_index), sc->format(), extent,
+                               shot_request.c_str());
+            shot_request.clear();
         }
         ++frame_number;
         if (frame_number % 300 == 0) {
