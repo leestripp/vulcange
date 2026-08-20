@@ -1,9 +1,14 @@
-// vulcanGE live demo (Phase 2 renderer): meshlet pipeline + CSM shadows.
-// Sphere on a ground plane, orbiting camera, one directional light with
-// 4-cascade log-split shadows. Close the window or press ESC to quit.
+// vulcanGE live demo (Phase 4): glTF skinned-character showcase.
+// Loads Fox (Walk), CesiumMan and BrainStem via the fastgltf importer
+// (vge::asset), evaluates skeletal animation on the CPU (vge::anim),
+// skins on the GPU (compute LBS) and draws through the deferred
+// G-Buffer chain next to a meshlet ground plane. Close the window or
+// press ESC to quit.
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <print>
 #include <vector>
@@ -11,6 +16,8 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+#include <vge/anim/animation.hpp>
+#include <vge/asset/gltf.hpp>
 #include <vge/gpu/gpu.hpp>
 #include <vge/math/math.hpp>
 #include <vge/platform/window.hpp>
@@ -23,55 +30,6 @@ using namespace vulcanGE;
 using namespace std::chrono_literals;
 
 namespace {
-
-struct SphereMesh {
-    std::vector<float> vertices; // 8 floats per vertex
-    std::vector<std::uint32_t> indices;
-};
-
-[[nodiscard]] SphereMesh make_uv_sphere(std::uint32_t sectors, std::uint32_t rings, float radius,
-                                        float cx, float cy, float cz) {
-    SphereMesh m;
-    constexpr float pi = 3.14159265358979F;
-    for (std::uint32_t r = 0; r <= rings; ++r) {
-        const float phi = pi * static_cast<float>(r) / static_cast<float>(rings);
-        const float y = std::cos(phi);
-        const float rr = std::sin(phi);
-        for (std::uint32_t s = 0; s <= sectors; ++s) {
-            const float theta = 2.0F * pi * static_cast<float>(s) / static_cast<float>(sectors);
-            const float x = rr * std::cos(theta);
-            const float z = rr * std::sin(theta);
-            m.vertices.insert(m.vertices.end(),
-                              {cx + radius * x, cy + radius * y, cz + radius * z, x, y, z,
-                               static_cast<float>(s) / static_cast<float>(sectors),
-                               static_cast<float>(r) / static_cast<float>(rings)});
-        }
-    }
-    for (std::uint32_t r = 0; r < rings; ++r) {
-        for (std::uint32_t s = 0; s < sectors; ++s) {
-            const std::uint32_t a = r * (sectors + 1) + s;
-            const std::uint32_t b = a + sectors + 1;
-            m.indices.insert(m.indices.end(), {a, a + 1, b, a + 1, b + 1, b});
-        }
-    }
-    return m;
-}
-
-[[nodiscard]] SphereMesh make_ground_plane(float half_extent, float y) {
-    SphereMesh m;
-    const float h = half_extent;
-    const float verts[4][8] = {
-        {-h, y, -h, 0, 1, 0, 0, 0},
-        {h, y, -h, 0, 1, 0, 1, 0},
-        {h, y, h, 0, 1, 0, 1, 1},
-        {-h, y, h, 0, 1, 0, 0, 1},
-    };
-    for (const auto& v : verts) {
-        m.vertices.insert(m.vertices.end(), v, v + 8);
-    }
-    m.indices = {0, 2, 1, 0, 3, 2};
-    return m;
-}
 
 struct FrameUBO {
     math::Matrix4x4 view;
@@ -97,15 +55,20 @@ struct MeshletPush {
     float lod_px_factor;
 };
 
-struct ShadowPush {
+struct SkinningPush {
+    std::uint32_t bind_vert_buf;
+    std::uint32_t skin_attr_buf;
+    std::uint32_t palette_buf;
+    std::uint32_t out_vert_buf;
+    std::uint32_t vertex_count;
+};
+
+struct SkinnedPush { // shared VERTEX|FRAGMENT block (gbuffer.frag prefix)
     float model[16];
-    std::uint32_t meshlet_count;
-    std::uint32_t meshlet_buf;
-    std::uint32_t vertex_buf;
-    std::uint32_t vidx_buf;
-    std::uint32_t tidx_buf;
-    std::uint32_t light_buf;
-    std::uint32_t cascade_index;
+    std::uint32_t texture_index;
+    std::uint32_t vert_buf;
+    std::uint32_t index_buf;
+    std::uint32_t pad0;
 };
 
 struct LightingPush {
@@ -123,9 +86,6 @@ struct LightingPush {
 };
 
 constexpr std::uint32_t invalid_index = 0xFFFFFFFFu;
-constexpr std::uint32_t shadow_atlas_size = 4096;
-constexpr std::uint32_t cascade_size = shadow_atlas_size / 2;
-constexpr std::uint32_t frames_in_flight = 2;
 
 void set_viewport_scissor(VkCommandBuffer cmd, VkExtent2D e) {
     const VkViewport vp{0, 0, static_cast<float>(e.width), static_cast<float>(e.height), 0, 1};
@@ -134,10 +94,42 @@ void set_viewport_scissor(VkCommandBuffer cmd, VkExtent2D e) {
     vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
+[[nodiscard]] math::Matrix4x4 trs(const math::Vector4& translation, float yaw_rad, float scale) {
+    math::Matrix4x4 m =
+        math::Quaternion::from_axis_angle({0, 1, 0, 0}, yaw_rad).to_matrix();
+    for (std::size_t c = 0; c < 3; ++c) {
+        m.cols[c].x *= scale;
+        m.cols[c].y *= scale;
+        m.cols[c].z *= scale;
+    }
+    m.cols[3] = {translation.x, translation.y, translation.z, 1.0F};
+    return m;
+}
+
+// A loaded glTF character with its GPU skinning resources.
+struct Character {
+    asset::SkinnedScene scene;
+    gpu::Buffer bind_vert_buf;
+    gpu::Buffer skin_attr_buf;
+    gpu::Buffer palette_buf;
+    gpu::Buffer out_vert_buf;
+    gpu::Buffer index_buf;
+    std::vector<math::Matrix4x4> pose;
+    math::Matrix4x4 model = math::Matrix4x4::identity();
+    std::uint32_t vertex_count = 0;
+    std::uint32_t index_count = 0;
+    float speed = 1.0F;
+    float time_offset = 0.0F;
+    // Bindless indices, refreshed every frame at registration time.
+    std::uint32_t i_bind = 0, i_skin = 0, i_palette = 0, i_out = 0, i_index = 0;
+    std::uint32_t tex_index = 0;
+    const char* name = "";
+};
+
 } // namespace
 
 int main() {
-    auto win = platform::Window::create({.title = "vulcanGE demo — Phase 2 (ESC to quit)",
+    auto win = platform::Window::create({.title = "vulcanGE demo — Phase 4 glTF showcase (ESC)",
                                          .width = 1280, .height = 720});
     if (!win) {
         std::println(stderr, "window creation failed");
@@ -161,8 +153,10 @@ int main() {
     auto alloc = gpu::Allocator::create(*inst, *dev);
     if (!alloc) return 1;
 
+    const bool want_shot = std::getenv("VGE_SHOT_FRAME") != nullptr;
+    const VkImageUsageFlags sc_extra = want_shot ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0;
     VkExtent2D extent = win->framebuffer_extent();
-    auto sc = gpu::Swapchain::create(*dev, *surface, {.extent = extent});
+    auto sc = gpu::Swapchain::create(*dev, *surface, {.extent = extent, .extra_usage = sc_extra});
     if (!sc) return 1;
     extent = sc->extent();
     std::println("swapchain {}x{}, {} images", extent.width, extent.height, sc->image_count());
@@ -174,14 +168,76 @@ int main() {
         vkGetDeviceProcAddr(dev->handle(), "vkCmdDrawMeshTasksEXT"));
     if (draw_mesh_tasks == nullptr) return 1;
 
-    // ---- Scene ----
-    const SphereMesh sphere = make_uv_sphere(48, 24, 1.0F, 0.0F, 0.5F, 0.8F);
-    const SphereMesh ground = make_ground_plane(15.0F, -1.2F);
-    auto mesh_sphere = render::MeshletSet::create(*alloc, sphere.vertices, sphere.indices, "sphere");
-    auto mesh_ground = render::MeshletSet::create(*alloc, ground.vertices, ground.indices, "ground");
-    if (!mesh_sphere || !mesh_ground) return 1;
-    std::println("sphere: {} meshlets, ground: {} meshlets", mesh_sphere->meshlet_count(),
-                 mesh_ground->meshlet_count());
+    auto make_buf = [&](VkDeviceSize size, bool host, const char* name) {
+        auto b = gpu::Buffer::create(*alloc, {.size = size,
+                                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                              .host_visible = host,
+                                              .debug_name = name});
+        if (!b) {
+            std::println(stderr, "buffer {} allocation failed", name);
+            std::exit(1);
+        }
+        return std::move(*b);
+    };
+    auto write_buf = [](gpu::Buffer& buf, const auto& data) {
+        (void)buf.write(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(data.data()), data.size() * sizeof(data[0])));
+    };
+
+    // ---- Characters (glTF skinned meshes) ----
+    auto load_character = [&](const char* file, std::size_t anim_index,
+                              const math::Matrix4x4& placement, float speed, float time_offset,
+                              const char* name) {
+        Character c;
+        auto scene = asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/" + file, anim_index);
+        if (!scene) {
+            std::println(stderr, "{}: {}", name, scene.error());
+            std::exit(1);
+        }
+        c.scene = std::move(*scene);
+        c.name = name;
+        c.speed = speed;
+        c.time_offset = time_offset;
+        c.vertex_count = static_cast<std::uint32_t>(c.scene.mesh.vertices.size() / 8);
+        c.index_count = static_cast<std::uint32_t>(c.scene.mesh.indices.size());
+        c.model = placement * c.scene.root_transform;
+        const std::size_t bones = c.scene.skeleton.parents.size();
+        c.pose.resize(bones);
+        c.bind_vert_buf = make_buf(c.scene.mesh.vertices.size() * 4, true, "bind_verts");
+        write_buf(c.bind_vert_buf, c.scene.mesh.vertices);
+        c.skin_attr_buf = make_buf(c.scene.mesh.skin.size() * 4, true, "skin_attrs");
+        write_buf(c.skin_attr_buf, c.scene.mesh.skin);
+        c.palette_buf = make_buf(bones * sizeof(math::Matrix4x4), true, "palette");
+        c.out_vert_buf = make_buf(c.scene.mesh.vertices.size() * 4, false, "skinned_verts");
+        c.index_buf = make_buf(c.scene.mesh.indices.size() * 4, true, "indices");
+        write_buf(c.index_buf, c.scene.mesh.indices);
+        std::println("{}: {} verts, {} tris, {} bones, clip {:.2f}s", name, c.vertex_count,
+                     c.index_count / 3, bones, c.scene.clip.duration);
+        return c;
+    };
+
+    std::vector<Character> characters;
+    // Fox is authored ~100x real size with no scale node; shrink + lay along X.
+    characters.push_back(load_character("Fox/Fox.glb", 1, // "Walk"
+                                        trs({-2.6F, 0.0F, 0.0F, 0}, 1.35F, 0.022F),
+                                        1.0F, 0.0F, "Fox(walk)"));
+    characters.push_back(load_character("CesiumMan/CesiumMan.glb", 0,
+                                        trs({-0.2F, 0.0F, 0.9F, 0}, 0.15F, 1.15F),
+                                        1.0F, 0.4F, "CesiumMan"));
+    characters.push_back(load_character("BrainStem/BrainStem.glb", 0,
+                                        trs({2.3F, 0.0F, 0.1F, 0}, -0.5F, 1.0F),
+                                        1.0F, 0.8F, "BrainStem"));
+
+    // ---- Ground plane (meshlet path) ----
+    const float h = 15.0F;
+    const std::vector<float> ground_verts = {
+        -h, 0, -h, 0, 1, 0, 0, 0, h,  0, -h, 0, 1, 0, 1, 0,
+        h,  0, h,  0, 1, 0, 1, 1, -h, 0, h,  0, 1, 0, 0, 1,
+    };
+    const std::vector<std::uint32_t> ground_idx = {0, 2, 1, 0, 3, 2};
+    auto mesh_ground =
+        render::MeshletSet::create(*alloc, ground_verts, ground_idx, "ground");
+    if (!mesh_ground) return 1;
 
     // ---- Per-frame resources ----
     auto frame_ubo = gpu::Buffer::create(*alloc, {.size = sizeof(FrameUBO),
@@ -189,11 +245,6 @@ int main() {
                                                   .host_visible = true,
                                                   .debug_name = "frame_ubo"});
     if (!frame_ubo) return 1;
-    auto light_buf = gpu::Buffer::create(*alloc, {.size = render::max_shadow_cascades * 40 * 4,
-                                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                  .host_visible = true,
-                                                  .debug_name = "light_cascades"});
-    if (!light_buf) return 1;
 
     // ---- Textures ----
     auto pool = gpu::CommandPool::create(*dev, dev->info().queues.graphics);
@@ -220,23 +271,87 @@ int main() {
         fence->reset();
     };
 
-    auto upload_texture = [&](std::uint32_t size, auto&& pixel_fn, const char* name) {
-        std::vector<std::byte> pixels(size * size * 4);
-        for (std::uint32_t y = 0; y < size; ++y) {
-            for (std::uint32_t x = 0; x < size; ++x) {
-                pixel_fn(x, y, pixels.data() + (y * size + x) * 4);
+    auto capture_screenshot = [&](gpu::Allocator& al, VkImage image, VkFormat fmt,
+                                  VkExtent2D ext, const char* path) {
+        const VkDeviceSize size = VkDeviceSize{ext.width} * ext.height * 4;
+        auto rb = gpu::Buffer::create(al, {.size = size,
+                                           .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           .host_readable = true,
+                                           .debug_name = "shot_readback"});
+        if (!rb) return;
+        one_time_submit([&](VkCommandBuffer cmd) {
+            const VkImageMemoryBarrier2 b0{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo dep0{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b0};
+            vkCmdPipelineBarrier2(cmd, &dep0);
+            const VkBufferImageCopy region{
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .imageExtent = {ext.width, ext.height, 1}};
+            vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   rb->handle(), 1, &region);
+            const VkImageMemoryBarrier2 b1{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .dstAccessMask = VK_ACCESS_2_NONE,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo dep1{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b1};
+            vkCmdPipelineBarrier2(cmd, &dep1);
+        });
+        rb->invalidate();
+        const std::byte* bytes = rb->mapped();
+        if (bytes == nullptr) return;
+        FILE* f = std::fopen(path, "wb");
+        if (f == nullptr) return;
+        std::fprintf(f, "P6\n%u %u\n255\n", ext.width, ext.height);
+        const bool bgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB);
+        for (std::uint32_t y = 0; y < ext.height; ++y) {
+            for (std::uint32_t x = 0; x < ext.width; ++x) {
+                const std::byte* px = bytes + (y * ext.width + x) * 4;
+                const std::byte rgb[3] = {bgra ? px[2] : px[0], px[1], bgra ? px[0] : px[2]};
+                (void)std::fwrite(rgb, 1, 3, f);
             }
         }
-        auto img = gpu::Image::create(*alloc, {.width = size, .height = size,
+        std::fclose(f);
+        std::println("screenshot written to {}", path);
+    };
+
+    auto solid_texture = [&](std::uint8_t r, std::uint8_t g, std::uint8_t b, const char* name) {
+        std::vector<std::byte> px(4 * 4 * 4);
+        for (std::size_t i = 0; i < 16; ++i) {
+            px[i * 4 + 0] = std::byte{r};
+            px[i * 4 + 1] = std::byte{g};
+            px[i * 4 + 2] = std::byte{b};
+            px[i * 4 + 3] = std::byte{255};
+        }
+        auto img = gpu::Image::create(*alloc, {.width = 4, .height = 4,
                                                .format = VK_FORMAT_R8G8B8A8_UNORM,
                                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                                .debug_name = name});
-        auto staging = gpu::Buffer::create(*alloc, {.size = pixels.size(),
+        auto staging = gpu::Buffer::create(*alloc, {.size = px.size(),
                                                     .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                                     .host_visible = true,
                                                     .debug_name = "tex_staging"});
-        (void)staging->write(pixels);
+        (void)staging->write(px);
         one_time_submit([&](VkCommandBuffer cmd) {
             const VkImageMemoryBarrier2 b0{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -253,8 +368,7 @@ int main() {
                                         .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b0};
             vkCmdPipelineBarrier2(cmd, &dep0);
             const VkBufferImageCopy region{
-                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                .imageExtent = {size, size, 1}};
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}};
             vkCmdCopyBufferToImage(cmd, staging->handle(), img->handle(),
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             const VkImageMemoryBarrier2 b1{
@@ -276,19 +390,10 @@ int main() {
         return std::move(*img);
     };
 
-    auto checker = upload_texture(64,
-                                  [](std::uint32_t x, std::uint32_t y, std::byte* px) {
-                                      const bool dark = ((x / 8) + (y / 8)) % 2 == 0;
-                                      const std::byte c{dark ? std::byte{50} : std::byte{210}};
-                                      px[0] = c; px[1] = c; px[2] = c; px[3] = std::byte{255};
-                                  },
-                                  "checker");
-    auto ground_tex = upload_texture(4,
-                                     [](std::uint32_t, std::uint32_t, std::byte* px) {
-                                         px[0] = std::byte{150}; px[1] = std::byte{165};
-                                         px[2] = std::byte{180}; px[3] = std::byte{255};
-                                     },
-                                     "ground_gray");
+    auto ground_tex = solid_texture(96, 128, 82, "ground_green");
+    auto fox_tex = solid_texture(206, 120, 52, "fox_orange");
+    auto cesium_tex = solid_texture(120, 140, 180, "cesium_blue");
+    auto brain_tex = solid_texture(150, 168, 140, "brainstem_sage");
 
     const VkSamplerCreateInfo sampler_ci{
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -314,8 +419,8 @@ int main() {
     };
     auto task_shader = load_module("meshlet.task.spv");
     auto mesh_shader = load_module("meshlet.mesh.spv");
-    auto shadow_task = load_module("shadow.task.spv");
-    auto shadow_mesh = load_module("shadow.mesh.spv");
+    auto skinning_cs = load_module("skinning.comp.spv");
+    auto skinned_vs = load_module("skinned.vert.spv");
     auto gbuffer_fs = load_module("gbuffer.frag.spv");
     auto fullscreen_vs = load_module("fullscreen.vert.spv");
     auto lighting_fs = load_module("lighting.frag.spv");
@@ -325,14 +430,21 @@ int main() {
         .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT |
                       VK_SHADER_STAGE_FRAGMENT_BIT,
         .offset = 0, .size = sizeof(MeshletPush)};
-    const VkPushConstantRange shadow_push_range{
-        .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT,
-        .offset = 0, .size = sizeof(ShadowPush)};
+    const VkPushConstantRange skinning_push_range{
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = sizeof(SkinningPush)};
+    const VkPushConstantRange skinned_push_range{
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        .offset = 0, .size = sizeof(SkinnedPush)};
     const VkPushConstantRange lighting_push_range{
         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = sizeof(LightingPush)};
     const VkPushConstantRange present_push_range{
         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 4};
 
+    auto skinning_pipeline = gpu::ComputePipeline::create(
+        *dev, {.shader = &skinning_cs,
+               .set_layouts = {bindless->layout()},
+               .push_constant_ranges = {skinning_push_range},
+               .debug_name = "skinning"});
     auto prepass_pipeline = gpu::GraphicsPipeline::create(
         *dev, {.task = &task_shader, .mesh = &mesh_shader,
                .set_layouts = {bindless->layout()},
@@ -341,14 +453,14 @@ int main() {
                .depth_test = true, .depth_write = true,
                .cull_mode = VK_CULL_MODE_NONE,
                .debug_name = "meshlet_prepass"});
-    auto shadow_pipeline = gpu::GraphicsPipeline::create(
-        *dev, {.task = &shadow_task, .mesh = &shadow_mesh,
+    auto skinned_prepass_pipeline = gpu::GraphicsPipeline::create(
+        *dev, {.vertex = &skinned_vs,
                .set_layouts = {bindless->layout()},
-               .push_constant_ranges = {shadow_push_range},
+               .push_constant_ranges = {skinned_push_range},
                .depth_format = VK_FORMAT_D32_SFLOAT,
                .depth_test = true, .depth_write = true,
                .cull_mode = VK_CULL_MODE_NONE,
-               .debug_name = "csm_casters"});
+               .debug_name = "skinned_prepass"});
     auto gbuffer_pipeline = gpu::GraphicsPipeline::create(
         *dev, {.task = &task_shader, .mesh = &mesh_shader, .fragment = &gbuffer_fs,
                .set_layouts = {bindless->layout()},
@@ -360,6 +472,17 @@ int main() {
                .depth_compare = VK_COMPARE_OP_EQUAL,
                .cull_mode = VK_CULL_MODE_NONE,
                .debug_name = "meshlet_gbuffer"});
+    auto skinned_pipeline = gpu::GraphicsPipeline::create(
+        *dev, {.vertex = &skinned_vs, .fragment = &gbuffer_fs,
+               .set_layouts = {bindless->layout()},
+               .push_constant_ranges = {skinned_push_range},
+               .color_formats = {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                 VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM},
+               .depth_format = VK_FORMAT_D32_SFLOAT,
+               .depth_test = true, .depth_write = false,
+               .depth_compare = VK_COMPARE_OP_EQUAL,
+               .cull_mode = VK_CULL_MODE_NONE,
+               .debug_name = "skinned_gbuffer"});
     auto lighting_pipeline = gpu::GraphicsPipeline::create(
         *dev, {.vertex = &fullscreen_vs, .fragment = &lighting_fs,
                .set_layouts = {bindless->layout()},
@@ -374,8 +497,9 @@ int main() {
                .color_formats = {sc->format()},
                .cull_mode = VK_CULL_MODE_NONE,
                .debug_name = "present"});
-    if (!prepass_pipeline || !shadow_pipeline || !gbuffer_pipeline || !lighting_pipeline ||
-        !present_pipeline) {
+    if (!skinning_pipeline || !prepass_pipeline || !skinned_prepass_pipeline ||
+        !gbuffer_pipeline || !skinned_pipeline ||
+        !lighting_pipeline || !present_pipeline) {
         std::println(stderr, "pipeline creation failed");
         return 1;
     }
@@ -389,19 +513,20 @@ int main() {
     }
     std::vector<bool> image_presented(sc->image_count(), false);
 
-    const math::Matrix4x4 model = math::Matrix4x4::identity();
+    const math::Matrix4x4 ground_model = math::Matrix4x4::identity();
     const math::Vector4 light_dir = math::Vector4{0.30F, -1.0F, -0.35F, 0}.normalized3();
     render::FrameGraph fg;
 
     LightingPush lighting_push{};
+    std::uint32_t ground_tex_index = 0;
+    std::uint32_t scene_tex_index = 0;
 
-    auto draw_object = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
-                           const render::MeshletSet& mesh, std::uint32_t buf_base,
-                           std::uint32_t texture_index) {
+    auto draw_ground = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
+                           std::uint32_t buf_base) {
         MeshletPush push{};
-        std::memcpy(push.model, model.cols, sizeof(push.model));
-        push.texture_index = texture_index;
-        push.meshlet_count = mesh.meshlet_count();
+        std::memcpy(push.model, ground_model.cols, sizeof(push.model));
+        push.texture_index = ground_tex_index;
+        push.meshlet_count = mesh_ground->meshlet_count();
         push.meshlet_buf = buf_base + 0;
         push.vertex_buf = buf_base + 1;
         push.vidx_buf = buf_base + 2;
@@ -415,25 +540,31 @@ int main() {
                            VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT |
                                VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
-        draw_mesh_tasks(ctx.cmd, (mesh.meshlet_count() + 31) / 32, 1, 1);
+        draw_mesh_tasks(ctx.cmd, (mesh_ground->meshlet_count() + 31) / 32, 1, 1);
     };
 
-    auto draw_caster = [&](const render::PassContext& ctx, const render::MeshletSet& mesh,
-                           std::uint32_t buf_base, std::uint32_t cascade) {
-        ShadowPush push{};
-        std::memcpy(push.model, model.cols, sizeof(push.model));
-        push.meshlet_count = mesh.meshlet_count();
-        push.meshlet_buf = buf_base + 0;
-        push.vertex_buf = buf_base + 1;
-        push.vidx_buf = buf_base + 2;
-        push.tidx_buf = buf_base + 3;
-        push.light_buf = 8;
-        push.cascade_index = cascade;
-        vkCmdPushConstants(ctx.cmd, shadow_pipeline->layout(),
-                           VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
+    auto draw_character = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
+                              const Character& c) {
+        SkinnedPush push{};
+        std::memcpy(push.model, c.model.cols, sizeof(push.model));
+        push.texture_index = c.tex_index;
+        push.vert_buf = c.i_out;
+        push.index_buf = c.i_index;
+        vkCmdPushConstants(ctx.cmd, pipe.layout(),
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(push), &push);
-        draw_mesh_tasks(ctx.cmd, (mesh.meshlet_count() + 31) / 32, 1, 1);
+        vkCmdDraw(ctx.cmd, c.index_count, 1, 0, 0);
     };
+
+    // Screenshot config (debug hook): copies the presented backbuffer to a PPM.
+    int shot_frame = [] {
+        const char* e = std::getenv("VGE_SHOT_FRAME");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
+    const char* shot_path = [] {
+        const char* e = std::getenv("VGE_SHOT_PATH");
+        return e != nullptr ? e : "/tmp/vge_shot.ppm";
+    }();
 
     std::println("rendering — close the window or press ESC to quit");
     const auto t0 = std::chrono::steady_clock::now();
@@ -445,17 +576,17 @@ int main() {
             break;
         }
 
-        // Orbiting camera.
         const float t =
             std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
-        const float angle = t * 0.35F;
-        const math::Vector4 eye{3.4F * std::sin(angle), 1.4F, 3.4F * std::cos(angle), 0};
-        const math::Matrix4x4 view = math::Matrix4x4::look_at_rh(eye, {0, 0, 0.5F, 0},
-                                                                 {0, 1, 0, 0});
+
+        // Orbiting camera.
+        const float angle = t * 0.22F;
+        const math::Vector4 eye{5.6F * std::sin(angle), 2.1F, 5.6F * std::cos(angle), 0};
+        const math::Matrix4x4 view =
+            math::Matrix4x4::look_at_rh(eye, {0, 0.9F, 0, 0}, {0, 1, 0, 0});
         const math::Matrix4x4 proj = math::Matrix4x4::perspective_vulkan(
             1.0472F, static_cast<float>(extent.width) / static_cast<float>(extent.height), 0.1F);
         const math::Matrix4x4 vp = proj * view;
-        const math::Matrix4x4 inv_vp = vp.inverse();
 
         FrameUBO ubo{};
         ubo.view = view;
@@ -465,22 +596,18 @@ int main() {
         ubo.camera_pos[0] = eye.x; ubo.camera_pos[1] = eye.y; ubo.camera_pos[2] = eye.z;
         render::extract_frustum_planes(vp,
                                        *reinterpret_cast<math::Vector4(*)[6]>(ubo.frustum_planes));
-        ubo.inv_view_proj = inv_vp;
+        ubo.inv_view_proj = vp.inverse();
         (void)frame_ubo->write(
             std::span<const std::byte>(reinterpret_cast<const std::byte*>(&ubo), sizeof(ubo)));
 
-        const auto cascades = render::compute_shadow_cascades(inv_vp, 0.1F, 30.0F, light_dir,
-                                                              render::max_shadow_cascades);
-        std::vector<std::uint32_t> light_data(cascades.size() * 40);
-        for (std::size_t i = 0; i < cascades.size(); ++i) {
-            std::uint32_t* dst = light_data.data() + i * 40;
-            std::memcpy(dst, &cascades[i].light_vp.cols[0].x, 16 * sizeof(float));
-            std::memcpy(dst + 16, cascades[i].frustum_planes, 24 * sizeof(float));
-            lighting_push.splits[i] = cascades[i].split_distance;
+        // CPU pose evaluation -> palette upload (per character).
+        for (auto& c : characters) {
+            anim::evaluate_pose(c.scene.skeleton, c.scene.clip, t * c.speed + c.time_offset,
+                                c.pose);
+            (void)c.palette_buf.write(std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(c.pose.data()),
+                c.pose.size() * sizeof(math::Matrix4x4)));
         }
-        (void)light_buf->write(std::span<const std::byte>(
-            reinterpret_cast<const std::byte*>(light_data.data()),
-            light_data.size() * sizeof(std::uint32_t)));
 
         std::uint32_t image_index = 0;
         const VkResult ar =
@@ -488,7 +615,9 @@ int main() {
                                   acquire_sem->handle(), VK_NULL_HANDLE, &image_index);
         if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
             vkDeviceWaitIdle(dev->handle());
-            sc = gpu::Swapchain::create(*dev, *surface, {.extent = win->framebuffer_extent()},
+            sc = gpu::Swapchain::create(*dev, *surface,
+                                        {.extent = win->framebuffer_extent(),
+                                         .extra_usage = sc_extra},
                                         sc->handle());
             if (!sc) break;
             extent = sc->extent();
@@ -501,11 +630,6 @@ int main() {
         const render::TextureHandle depth = fg.create_texture(
             "depth", {.width = extent.width, .height = extent.height,
                       .format = VK_FORMAT_D32_SFLOAT});
-        const render::TextureHandle shadow_atlas = fg.create_texture(
-            "csm_atlas", {.width = shadow_atlas_size, .height = shadow_atlas_size,
-                          .format = VK_FORMAT_D32_SFLOAT,
-                          .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                   VK_IMAGE_USAGE_SAMPLED_BIT});
         const render::TextureHandle gb_normal = fg.create_texture(
             "gb_normal", {.width = extent.width, .height = extent.height,
                           .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32});
@@ -524,52 +648,71 @@ int main() {
                                                  : VK_IMAGE_LAYOUT_UNDEFINED);
         image_presented[image_index] = true;
 
+        // Pass 1: GPU skinning for all characters.
+        fg.add_compute_pass("skinning", {}, {},
+                            [&](const render::PassContext& ctx) {
+                                vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                  skinning_pipeline->handle());
+                                const VkDescriptorSet set = bindless->set();
+                                vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                        skinning_pipeline->layout(), 0, 1, &set, 0,
+                                                        nullptr);
+                                for (const auto& c : characters) {
+                                    const SkinningPush push{.bind_vert_buf = c.i_bind,
+                                                            .skin_attr_buf = c.i_skin,
+                                                            .palette_buf = c.i_palette,
+                                                            .out_vert_buf = c.i_out,
+                                                            .vertex_count = c.vertex_count};
+                                    vkCmdPushConstants(ctx.cmd, skinning_pipeline->layout(),
+                                                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
+                                                       &push);
+                                    vkCmdDispatch(ctx.cmd, (c.vertex_count + 63) / 64, 1, 1);
+                                }
+                                for (const auto& c : characters) {
+                                    const VkBufferMemoryBarrier2 bb{
+                                        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                                        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                        .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                                        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .buffer = c.out_vert_buf.handle(), .offset = 0,
+                                        .size = VK_WHOLE_SIZE};
+                                    const VkDependencyInfo dep{
+                                        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                        .bufferMemoryBarrierCount = 1,
+                                        .pBufferMemoryBarriers = &bb};
+                                    vkCmdPipelineBarrier2(ctx.cmd, &dep);
+                                }
+                            });
+
+        // Pass 2: depth prepass (ground + characters).
         const render::Attachment depth_clear{
             .texture = depth, .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .store_op = VK_ATTACHMENT_STORE_OP_STORE,
             .clear = {.depthStencil = {.depth = 0.0F}}};
-        fg.add_graphics_pass("meshlet_prepass", {}, {}, depth_clear,
+        fg.add_graphics_pass("prepass", {}, {}, depth_clear,
                              [&](const render::PassContext& ctx) {
                                  set_viewport_scissor(ctx.cmd, extent);
+                                 const VkDescriptorSet set = bindless->set();
                                  vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                    prepass_pipeline->handle());
-                                 const VkDescriptorSet set = bindless->set();
                                  vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                          prepass_pipeline->layout(), 0, 1, &set, 0,
                                                          nullptr);
-                                 draw_object(ctx, *prepass_pipeline, *mesh_sphere, 0, 0);
-                                 draw_object(ctx, *prepass_pipeline, *mesh_ground, 4, 1);
-                             });
-
-        const render::Attachment atlas_clear{
-            .texture = shadow_atlas, .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
-            .clear = {.depthStencil = {.depth = 0.0F}}};
-        fg.add_graphics_pass("csm_casters", {}, {}, atlas_clear,
-                             [&](const render::PassContext& ctx) {
+                                 draw_ground(ctx, *prepass_pipeline, 0);
                                  vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                   shadow_pipeline->handle());
-                                 const VkDescriptorSet set = bindless->set();
+                                                   skinned_prepass_pipeline->handle());
                                  vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                         shadow_pipeline->layout(), 0, 1, &set, 0,
-                                                         nullptr);
-                                 for (std::uint32_t c = 0; c < render::max_shadow_cascades; ++c) {
-                                     const std::uint32_t qx = (c % 2) * cascade_size;
-                                     const std::uint32_t qy = (c / 2) * cascade_size;
-                                     const VkViewport cvp{static_cast<float>(qx),
-                                                          static_cast<float>(qy),
-                                                          static_cast<float>(cascade_size),
-                                                          static_cast<float>(cascade_size), 0, 1};
-                                     const VkRect2D csc{{static_cast<std::int32_t>(qx),
-                                                         static_cast<std::int32_t>(qy)},
-                                                        {cascade_size, cascade_size}};
-                                     vkCmdSetViewport(ctx.cmd, 0, 1, &cvp);
-                                     vkCmdSetScissor(ctx.cmd, 0, 1, &csc);
-                                     draw_caster(ctx, *mesh_sphere, 0, c);
-                                     draw_caster(ctx, *mesh_ground, 4, c);
+                                                         skinned_prepass_pipeline->layout(), 0, 1,
+                                                         &set, 0, nullptr);
+                                 for (const auto& c : characters) {
+                                     draw_character(ctx, *skinned_prepass_pipeline, c);
                                  }
                              });
 
+        // Pass 3: G-Buffer (ground + characters).
         const std::array gbuffer_atts{
             render::Attachment{.texture = gb_normal, .clear = {.color = {{0, 0, 0, 0}}}},
             render::Attachment{.texture = gb_albedo, .clear = {.color = {{0, 0, 0, 0}}}},
@@ -578,20 +721,28 @@ int main() {
         const render::Attachment depth_load{
             .texture = depth, .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
             .store_op = VK_ATTACHMENT_STORE_OP_STORE};
-        fg.add_graphics_pass("meshlet_gbuffer", {}, gbuffer_atts, depth_load,
+        fg.add_graphics_pass("gbuffer", {}, gbuffer_atts, depth_load,
                              [&](const render::PassContext& ctx) {
                                  set_viewport_scissor(ctx.cmd, extent);
+                                 const VkDescriptorSet set = bindless->set();
                                  vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                    gbuffer_pipeline->handle());
-                                 const VkDescriptorSet set = bindless->set();
                                  vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                          gbuffer_pipeline->layout(), 0, 1, &set, 0,
                                                          nullptr);
-                                 draw_object(ctx, *gbuffer_pipeline, *mesh_sphere, 0, 0);
-                                 draw_object(ctx, *gbuffer_pipeline, *mesh_ground, 4, 1);
+                                 draw_ground(ctx, *gbuffer_pipeline, 0);
+                                 vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                   skinned_pipeline->handle());
+                                 vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                         skinned_pipeline->layout(), 0, 1, &set, 0,
+                                                         nullptr);
+                                 for (const auto& c : characters) {
+                                     draw_character(ctx, *skinned_pipeline, c);
+                                 }
                              });
 
-        const std::array lighting_reads{gb_normal, gb_albedo, gb_material, depth, shadow_atlas};
+        // Pass 4: lighting (shadows/AO off in this demo).
+        const std::array lighting_reads{gb_normal, gb_albedo, gb_material, depth};
         const render::Attachment scene_att{.texture = scene_color,
                                            .clear = {.color = {{0, 0, 0, 0}}}};
         fg.add_graphics_pass("lighting", lighting_reads, {&scene_att, 1}, std::nullopt,
@@ -609,6 +760,7 @@ int main() {
                                  vkCmdDraw(ctx.cmd, 3, 1, 0, 0);
                              });
 
+        // Pass 5: present blit.
         const render::Attachment back_att{.texture = backbuffer,
                                           .clear = {.color = {{0, 0, 0, 1}}}};
         fg.add_graphics_pass("present_blit", {&scene_color, 1}, {&back_att, 1}, std::nullopt,
@@ -620,7 +772,7 @@ int main() {
                                  vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                          present_pipeline->layout(), 0, 1, &set, 0,
                                                          nullptr);
-                                 const std::uint32_t idx = 5;
+                                 const std::uint32_t idx = scene_tex_index;
                                  vkCmdPushConstants(ctx.cmd, present_pipeline->layout(),
                                                     VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(idx),
                                                     &idx);
@@ -634,39 +786,50 @@ int main() {
             break;
         }
 
+        // Bindless registration (fixed order; indices tracked for pushes).
         bindless->reset_buffers();
         bindless->reset_textures();
         bindless->reset_storage_images();
-        auto reg_mesh = [&](const render::MeshletSet& m) {
-            (void)bindless->register_buffer(m.meshlet_buffer(),
-                                            m.meshlet_count() * sizeof(render::GpuMeshlet));
-            (void)bindless->register_buffer(m.vertex_buffer(), m.vertex_count() *
-                                                                   render::vertex_floats *
-                                                                   sizeof(float));
-            (void)bindless->register_buffer(m.vertex_indices_buffer(), VK_WHOLE_SIZE);
-            (void)bindless->register_buffer(m.triangle_indices_buffer(), VK_WHOLE_SIZE);
+        std::uint32_t next_buf = 0;
+        auto reg_buf = [&](VkBuffer h, VkDeviceSize size) {
+            const std::uint32_t idx = next_buf++;
+            (void)bindless->register_buffer(h, size);
+            return idx;
         };
-        reg_mesh(*mesh_sphere);
-        reg_mesh(*mesh_ground);
-        (void)bindless->register_buffer(light_buf->handle(), VK_WHOLE_SIZE);
-        (void)bindless->register_texture(checker.view(), sampler);
-        (void)bindless->register_texture(ground_tex.view(), sampler);
-        (void)bindless->register_texture(fg.texture_view(gb_normal), sampler);
-        (void)bindless->register_texture(fg.texture_view(gb_albedo), sampler);
-        (void)bindless->register_texture(fg.texture_view(gb_material), sampler);
-        (void)bindless->register_texture(fg.texture_view(scene_color), sampler);
-        (void)bindless->register_texture(fg.texture_view(depth), sampler);
-        (void)bindless->register_texture(fg.texture_view(shadow_atlas), sampler);
-        lighting_push.normal_idx = 2;
-        lighting_push.albedo_idx = 3;
-        lighting_push.material_idx = 4;
-        lighting_push.depth_idx = 6;
-        lighting_push.shadow_idx = 7;
-        lighting_push.light_buf = 8;
-        lighting_push.cluster_buf = invalid_index; // clustered lights off
+        (void)reg_buf(mesh_ground->meshlet_buffer(),
+                      mesh_ground->meshlet_count() * sizeof(render::GpuMeshlet));
+        (void)reg_buf(mesh_ground->vertex_buffer(),
+                      mesh_ground->vertex_count() * render::vertex_floats * sizeof(float));
+        (void)reg_buf(mesh_ground->vertex_indices_buffer(), VK_WHOLE_SIZE);
+        (void)reg_buf(mesh_ground->triangle_indices_buffer(), VK_WHOLE_SIZE);
+        for (auto& c : characters) {
+            c.i_bind = reg_buf(c.bind_vert_buf.handle(), VK_WHOLE_SIZE);
+            c.i_skin = reg_buf(c.skin_attr_buf.handle(), VK_WHOLE_SIZE);
+            c.i_palette = reg_buf(c.palette_buf.handle(), VK_WHOLE_SIZE);
+            c.i_out = reg_buf(c.out_vert_buf.handle(), VK_WHOLE_SIZE);
+            c.i_index = reg_buf(c.index_buf.handle(), VK_WHOLE_SIZE);
+        }
+        std::uint32_t next_tex = 0;
+        auto reg_tex = [&](VkImageView v) {
+            const std::uint32_t idx = next_tex++;
+            (void)bindless->register_texture(v, sampler);
+            return idx;
+        };
+        ground_tex_index = reg_tex(ground_tex.view());
+        characters[0].tex_index = reg_tex(fox_tex.view());
+        characters[1].tex_index = reg_tex(cesium_tex.view());
+        characters[2].tex_index = reg_tex(brain_tex.view());
+        lighting_push.normal_idx = reg_tex(fg.texture_view(gb_normal));
+        lighting_push.albedo_idx = reg_tex(fg.texture_view(gb_albedo));
+        lighting_push.material_idx = reg_tex(fg.texture_view(gb_material));
+        scene_tex_index = reg_tex(fg.texture_view(scene_color));
+        lighting_push.depth_idx = reg_tex(fg.texture_view(depth));
+        lighting_push.ao_idx = invalid_index; // AO off
+        lighting_push.shadow_idx = invalid_index; // CSM off in this demo
+        lighting_push.light_buf = invalid_index;
+        lighting_push.cluster_buf = invalid_index;
         lighting_push.lights_buf = invalid_index;
         lighting_push.light_count = 0;
-        lighting_push.ao_idx = invalid_index; // AO off
         bindless->bind_frame_ubo(frame_ubo->handle(), sizeof(FrameUBO));
 
         pool->reset();
@@ -706,11 +869,18 @@ int main() {
         const VkResult pr = vkQueuePresentKHR(dev->graphics_queue(), &present_info);
         if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
             vkDeviceWaitIdle(dev->handle());
-            sc = gpu::Swapchain::create(*dev, *surface, {.extent = win->framebuffer_extent()},
+            sc = gpu::Swapchain::create(*dev, *surface,
+                                        {.extent = win->framebuffer_extent(),
+                                         .extra_usage = sc_extra},
                                         sc->handle());
             if (!sc) break;
             extent = sc->extent();
             std::fill(image_presented.begin(), image_presented.end(), false);
+        }
+        // Debug screenshot hook: VGE_SHOT_FRAME=N VGE_SHOT_PATH=out.ppm
+        if (shot_frame > 0 && frame_number == static_cast<std::uint64_t>(shot_frame)) {
+            capture_screenshot(*alloc, sc->image(image_index), sc->format(), extent, shot_path);
+            shot_frame = 0; // once
         }
         ++frame_number;
         if (frame_number % 300 == 0) {

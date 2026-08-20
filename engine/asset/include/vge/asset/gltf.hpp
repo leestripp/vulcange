@@ -28,10 +28,16 @@ struct SkinnedMesh {
 struct SkinnedScene {
     SkinnedMesh mesh;
     anim::Skeleton skeleton;
-    anim::AnimationClip clip; // first animation in the file
+    anim::AnimationClip clip; // animation selected by animation_index
+    // World transform of the skeleton root's ancestors (e.g. the glTF
+    // "Armature" node's scale/rotation). Per the glTF spec a skinned mesh
+    // ignores its own node transform, so this must be applied by the caller
+    // as part of the model matrix when drawing.
+    math::Matrix4x4 root_transform;
 };
 
+// animation_index selects which glTF animation becomes `clip` (0 = first).
 [[nodiscard]] std::expected<SkinnedScene, std::string>
-load_gltf_skinned(const std::filesystem::path& path);
+load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index = 0);
 
 } // namespace vulcanGE::asset

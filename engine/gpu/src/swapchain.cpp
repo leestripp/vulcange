@@ -108,7 +108,8 @@ Swapchain::create(const Device& device, VkSurfaceKHR surface, const SwapchainDes
         .imageColorSpace = format->colorSpace,
         .imageExtent = extent,
         .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                      desc.extra_usage,
         .imageSharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = concurrent ? 2u : 0u,
         .pQueueFamilyIndices = concurrent ? queue_indices : nullptr,

@@ -24,6 +24,8 @@ struct SwapchainDesc {
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     std::uint32_t min_image_count = 2;                        // double-buffered
     VkExtent2D extent = {0, 0}; // {0,0} = derive from surface caps / window
+    // Extra usage flags OR'd into imageUsage (e.g. TRANSFER_SRC for readback).
+    VkImageUsageFlags extra_usage = 0;
 };
 
 class Swapchain {
