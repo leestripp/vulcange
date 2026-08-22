@@ -839,6 +839,7 @@ int main() {
     if (console_open) { // test hook: leave something visible for screenshots
         console.exec("cvarlist");
         console_input = "cam_radius 3";
+        if (std::getenv("VGE_BENCH_DEMO") != nullptr) console.exec("test_benchmark 64 90");
     }
 
     // ---- Core systems (Plan §4.5-§4.7): game clock + action input ----
@@ -883,6 +884,24 @@ int main() {
             }
         }
     });
+    // §16.2: VRAM budget snapshot for the HUD (refreshed every 30 frames).
+    gpu::BudgetStats vram{};
+    // §16.4: in-engine benchmark harness — drop N balls, measure physics for
+    // F frames, report avg/min/max step time through the console.
+    struct BenchState {
+        int frames_left = 0;
+        int frames_total = 0;
+        double sum_ms = 0.0, min_ms = 1e9, max_ms = 0.0;
+    } bench;
+    (void)console.register_command(
+        "test_benchmark", "test_benchmark [balls=128] [frames=180] - physics load benchmark",
+        [&](std::span<const std::string> args, config::Console& con) {
+            const int n = args.size() > 0 ? std::atoi(args[0].c_str()) : 128;
+            const int f = args.size() > 1 ? std::atoi(args[1].c_str()) : 180;
+            drop_balls(n);
+            bench = BenchState{.frames_left = f, .frames_total = f};
+            con.print(std::format("benchmark: {} balls ({} total), {} frames", n, balls.size(), f));
+        });
     (void)console.register_command("kick", "radial impulse on all balls from the camera",
                                    [&](std::span<const std::string>, config::Console& con) {
                                        events.publish(KickEvent{last_eye});
@@ -916,6 +935,22 @@ int main() {
         if (dt > 0.0F) fps_ema = fps_ema * 0.95F + (1.0F / dt) * 0.05F;
 
         cpu_prof.begin_frame();
+        if (frame_number % 30 == 0) vram = alloc->device_local_budget();
+        if (bench.frames_left > 0) {
+            double phys_ms = 0.0;
+            for (const auto& z : cpu_prof.zones()) {
+                if (z.name == "physics") phys_ms = z.ms_last;
+            }
+            bench.sum_ms += phys_ms;
+            bench.min_ms = std::min(bench.min_ms, phys_ms);
+            bench.max_ms = std::max(bench.max_ms, phys_ms);
+            if (--bench.frames_left == 0) {
+                console.print(std::format(
+                    "benchmark done: {} balls - avg {:.3f} ms, min {:.3f}, max {:.3f}",
+                    balls.size(), bench.sum_ms / bench.frames_total, bench.min_ms,
+                    bench.max_ms));
+            }
+        }
 
         // Game clock (§4.5): anim_speed drives time dilation; advance returns
         // the fixed sim ticks to run this frame. t = scaled game time.
@@ -992,6 +1027,10 @@ int main() {
                                     px, py, 14.0F, hud_quads);
                     py += 16.0F;
                 }
+                ui::layout_text(*atlas_result,
+                                std::format("vram {} / {} MB", vram.usage_bytes >> 20,
+                                            vram.budget_bytes >> 20),
+                                px, py, 14.0F, hud_quads);
             }
             hud_quads.resize(std::min(hud_quads.size(), hud_max_quads));
             (void)hud_quad_buf->write(
