@@ -93,6 +93,10 @@ public:
     // texture states (layout/stage/access) advance as barriers are emitted.
     void execute(VkCommandBuffer cmd);
 
+    // Optional GPU pass timing (§16.1): when set, execute() brackets every
+    // pass with timestamps. The caller drives begin_frame() and reads stats.
+    void set_timestamps(class PassTimestamps* ts) noexcept { timestamps_ = ts; }
+
     // Drops passes/resources and all transient allocations.
     void reset() noexcept;
 
@@ -138,6 +142,8 @@ private:
     // Per-pass internal steps.
     void execute_graphics(VkCommandBuffer cmd, Pass& pass);
     void execute_compute(VkCommandBuffer cmd, Pass& pass);
+
+    class PassTimestamps* timestamps_ = nullptr;
 
     PFN_vkCmdBeginDebugUtilsLabelEXT begin_label_ = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT end_label_ = nullptr;

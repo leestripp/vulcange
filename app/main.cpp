@@ -23,6 +23,7 @@
 #include <vge/async/task_system.hpp>
 #include <vge/core/camera.hpp>
 #include <vge/core/clock.hpp>
+#include <vge/core/profiler.hpp>
 #include <vge/core/scene.hpp>
 #include <vge/asset/gltf.hpp>
 #include <vge/gpu/gpu.hpp>
@@ -37,6 +38,7 @@
 #include <vge/config/config.hpp>
 #include <vge/render/frame_graph.hpp>
 #include <vge/render/meshlet.hpp>
+#include <vge/render/pass_timestamps.hpp>
 
 using namespace vulcanGE;
 using namespace std::chrono_literals;
@@ -664,6 +666,15 @@ int main() {
     const math::Vector4 light_dir = math::Vector4{0.30F, -1.0F, -0.35F, 0}.normalized3();
     render::FrameGraph fg;
 
+    // ---- Profiling (§16.1): CPU zones + per-pass GPU timestamps ----
+    core::Profiler cpu_prof;
+    auto pass_ts = render::PassTimestamps::create(*dev, 32);
+    if (pass_ts) {
+        fg.set_timestamps(&*pass_ts);
+    } else {
+        std::println(stderr, "GPU pass timing unavailable; HUD shows CPU zones only");
+    }
+
     LightingPush lighting_push{};
     std::uint32_t hud_quad_buf_idx = 0;
     std::uint32_t hud_atlas_idx = 0;
@@ -844,7 +855,6 @@ int main() {
     auto prev_frame = t0;
     float fps_ema = 60.0F;
     std::uint64_t frame_number = 0;
-    float phys_ms_ema = 0.0F;
 
     while (!win->should_close()) {
         const bool console_was_open = console_open; // ESC may close it this frame
@@ -863,6 +873,8 @@ int main() {
         prev_frame = frame_now;
         if (dt > 0.0F) fps_ema = fps_ema * 0.95F + (1.0F / dt) * 0.05F;
 
+        cpu_prof.begin_frame();
+
         // Game clock (§4.5): anim_speed drives time dilation; advance returns
         // the fixed sim ticks to run this frame. t = scaled game time.
         clock.set_time_scale(static_cast<double>(cvars.get_float("anim_speed", 1.0)));
@@ -874,10 +886,14 @@ int main() {
             hud_quads.clear();
             ui::layout_text(*atlas_result, "vulcanGE - Phase 4: skinned glTF showcase",
                             24.0F, 44.0F, 30.0F, hud_quads);
+            double phys_ms = 0.0;
+            for (const auto& z : cpu_prof.zones()) {
+                if (z.name == "physics") phys_ms = z.ms_ema;
+            }
             const std::string stats = std::format(
                 "{:.1f} fps ({:.2f} ms) - phys {:.2f} ms ({} balls) - scene {}/{}{}"
                 " - ` console: drop N, pause",
-                fps_ema, 1000.0F / fps_ema, phys_ms_ema, balls.size(), scene_updated,
+                fps_ema, 1000.0F / fps_ema, phys_ms, balls.size(), scene_updated,
                 scene.size(),
                 clock.paused()      ? " [PAUSED]"
                 : clock.time_scale() != 1.0 ? std::format(" [x{:.2f}]", clock.time_scale())
@@ -914,6 +930,25 @@ int main() {
                 for (auto it = lines.rbegin(); it != lines.rend() && y > 24.0F; ++it) {
                     ui::layout_text(*atlas_result, *it, 12.0F, y, 16.0F, hud_quads);
                     y -= 20.0F;
+                }
+            }
+            // §16.2 perf panel: GPU pass timings + CPU zones (top-right).
+            {
+                const float px = static_cast<float>(extent.width) - 260.0F;
+                float py = 44.0F;
+                if (pass_ts) {
+                    for (const auto& s : pass_ts->stats()) {
+                        ui::layout_text(*atlas_result,
+                                        std::format("gpu {:<14} {:.3f} ms", s.name, s.ms),
+                                        px, py, 14.0F, hud_quads);
+                        py += 16.0F;
+                    }
+                }
+                for (const auto& z : cpu_prof.zones()) {
+                    ui::layout_text(*atlas_result,
+                                    std::format("cpu {:<14} {:.3f} ms", z.name, z.ms_ema),
+                                    px, py, 14.0F, hud_quads);
+                    py += 16.0F;
                 }
             }
             hud_quads.resize(std::min(hud_quads.size(), hud_max_quads));
@@ -957,6 +992,7 @@ int main() {
             std::span<const std::byte>(reinterpret_cast<const std::byte*>(&ubo), sizeof(ubo)));
 
         // CPU pose evaluation -> palette upload (per character).
+        auto anim_zone = cpu_prof.scope("anim_pose");
         for (auto& c : characters) {
             anim::evaluate_pose(c.scene.skeleton, c.scene.clip,
                                 t * anim_speed * c.speed + c.time_offset,
@@ -965,22 +1001,26 @@ int main() {
                 reinterpret_cast<const std::byte*>(c.pose.data()),
                 c.pose.size() * sizeof(math::Matrix4x4)));
         }
+        anim_zone.~ScopedZone();
 
         // Fixed-step physics on the task graph, ticked by the game clock
         // (§4.5/§11.4); render interpolates between tick snapshots.
-        const auto phys_t0 = std::chrono::steady_clock::now();
-        for (std::uint32_t i = 0; i < sim_ticks; ++i) {
-            phys_world->step(static_cast<float>(clock.tick_dt()));
+        {
+            VGE_PROFILE_ZONE(cpu_prof, "physics");
+            for (std::uint32_t i = 0; i < sim_ticks; ++i) {
+                phys_world->step(static_cast<float>(clock.tick_dt()));
+            }
         }
-        phys_ms_ema = phys_ms_ema * 0.9F +
-                      std::chrono::duration<float, std::milli>(
-                          std::chrono::steady_clock::now() - phys_t0).count() * 0.1F;
         const float phys_alpha = static_cast<float>(clock.tick_alpha());
-        for (std::size_t i = 0; i < balls.size(); ++i) {
-            const math::Vector4 pos = phys_world->interpolated_position(balls[i], phys_alpha);
-            scene.set_local(ball_nodes[i], trs({pos.x, pos.y, pos.z, 0}, 0.0F, ball_radius));
+        {
+            VGE_PROFILE_ZONE(cpu_prof, "scene_sync");
+            for (std::size_t i = 0; i < balls.size(); ++i) {
+                const math::Vector4 pos =
+                    phys_world->interpolated_position(balls[i], phys_alpha);
+                scene.set_local(ball_nodes[i], trs({pos.x, pos.y, pos.z, 0}, 0.0F, ball_radius));
+            }
+            scene_updated = scene.update_world(); // single flat pass (§4.2)
         }
-        scene_updated = scene.update_world(); // single flat pass (§4.2)
 
         std::uint32_t image_index = 0;
         const VkResult ar =
@@ -1247,6 +1287,7 @@ int main() {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vkBeginCommandBuffer(*cmd, &begin_ci);
+        if (pass_ts) pass_ts->begin_frame(*cmd);
         fg.execute(*cmd);
         vkEndCommandBuffer(*cmd);
 
@@ -1296,6 +1337,7 @@ int main() {
                                shot_request.c_str());
             shot_request.clear();
         }
+        cpu_prof.end_frame();
         ++frame_number;
         if (frame_number % 300 == 0) {
             std::println("frame {} ({}s)", frame_number, static_cast<int>(t));
@@ -1303,6 +1345,7 @@ int main() {
     }
 
     vkDeviceWaitIdle(dev->handle());
+    fg.set_timestamps(nullptr);
     fg.reset();
     vkDestroySampler(dev->handle(), sampler, nullptr);
     sc = {};

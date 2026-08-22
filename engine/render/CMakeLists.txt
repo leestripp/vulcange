@@ -1,5 +1,6 @@
 add_library(vge_render STATIC
     src/frame_graph.cpp
+    src/pass_timestamps.cpp
     src/bindless_table.cpp
     src/meshlet.cpp
     src/hiz.cpp

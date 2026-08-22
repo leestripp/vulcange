@@ -1,5 +1,7 @@
 #include <vge/render/frame_graph.hpp>
 
+#include <vge/render/pass_timestamps.hpp>
+
 #include <array>
 
 namespace vulcanGE::render {
@@ -245,6 +247,7 @@ void FrameGraph::execute_compute(VkCommandBuffer cmd, Pass& pass) {
 
 void FrameGraph::execute(VkCommandBuffer cmd) {
     for (Pass& pass : passes_) {
+        if (timestamps_ != nullptr) timestamps_->before_pass(cmd, pass.name);
         if (begin_label_ != nullptr) {
             const VkDebugUtilsLabelEXT label{
                 .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
@@ -260,6 +263,7 @@ void FrameGraph::execute(VkCommandBuffer cmd) {
         if (end_label_ != nullptr) {
             end_label_(cmd);
         }
+        if (timestamps_ != nullptr) timestamps_->after_pass(cmd);
     }
 
     // Final present transitions (Plan §5.4: swapchain -> PRESENT_SRC_KHR).
