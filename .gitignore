@@ -4,9 +4,9 @@ build/
 # ---- Agent runtime state (daedalus: memory, session scratch, skills cache) ----
 .daedalus*/
 
-# ---- Crash artifacts ----
-core
-core.*
+# ---- Crash artifacts (cwd = repo root) ----
+/core
+/core.*
 
 # ---- Editor / IDE ----
 .vscode/

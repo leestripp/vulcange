@@ -1,5 +1,6 @@
 add_library(vge_platform STATIC
     src/window.cpp
+    src/input.cpp
 )
 add_library(vge::platform ALIAS vge_platform)
 target_include_directories(vge_platform PUBLIC include)

@@ -21,10 +21,13 @@
 
 #include <vge/anim/animation.hpp>
 #include <vge/async/task_system.hpp>
+#include <vge/core/camera.hpp>
+#include <vge/core/clock.hpp>
 #include <vge/asset/gltf.hpp>
 #include <vge/gpu/gpu.hpp>
 #include <vge/math/math.hpp>
 #include <vge/physics/physics.hpp>
+#include <vge/platform/input.hpp>
 #include <vge/platform/window.hpp>
 #include <vge/render/bindless_table.hpp>
 #include <vge/render/csm.hpp>
@@ -814,35 +817,61 @@ int main() {
         console_input = "cam_radius 3";
     }
 
+    // ---- Core systems (Plan §4.5-§4.7): game clock + action input ----
+    core::GameClock clock;
+    (void)console.register_command("pause", "pause/resume the simulation (§4.5)",
+                                   [&](std::span<const std::string>, config::Console& con) {
+                                       clock.set_paused(!clock.paused());
+                                       con.print(clock.paused() ? "paused" : "resumed");
+                                   });
+    platform::InputSystem input;
+    input.push_context("Gameplay");
+    const platform::ActionId act_quit = input.define_action(
+        "Gameplay", "Quit", {{platform::InputSource::key, GLFW_KEY_ESCAPE}});
+    const platform::ActionId act_drop = input.define_action(
+        "Gameplay", "DropBalls", {{platform::InputSource::key, GLFW_KEY_B}});
+
     std::println("rendering — close the window or press ESC to quit");
     const auto t0 = std::chrono::steady_clock::now();
     auto prev_frame = t0;
     float fps_ema = 60.0F;
     std::uint64_t frame_number = 0;
-    constexpr float phys_dt = 1.0F / 60.0F; // fixed step (Plan §11.4)
-    float phys_accum = 0.0F;
     float phys_ms_ema = 0.0F;
 
     while (!win->should_close()) {
+        const bool console_was_open = console_open; // ESC may close it this frame
         platform::Window::poll_events();
-        if (!console_open && glfwGetKey(win->handle(), GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+        input.begin_frame();
+        input.poll(*win);
+        if (!console_open && !console_was_open && input.pressed(act_quit)) {
             break;
+        }
+        if (!console_open && !console_was_open && input.pressed(act_drop)) {
+            drop_balls(8);
         }
 
         const auto frame_now = std::chrono::steady_clock::now();
-        const float t = std::chrono::duration<float>(frame_now - t0).count();
         const float dt = std::chrono::duration<float>(frame_now - prev_frame).count();
         prev_frame = frame_now;
         if (dt > 0.0F) fps_ema = fps_ema * 0.95F + (1.0F / dt) * 0.05F;
+
+        // Game clock (§4.5): anim_speed drives time dilation; advance returns
+        // the fixed sim ticks to run this frame. t = scaled game time.
+        clock.set_time_scale(static_cast<double>(cvars.get_float("anim_speed", 1.0)));
+        const std::uint32_t sim_ticks = clock.advance(dt);
+        const float t = static_cast<float>(clock.time());
 
         // Rebuild the HUD quad batch (FPS + captions) and upload it.
         if (hud_enabled) {
             hud_quads.clear();
             ui::layout_text(*atlas_result, "vulcanGE - Phase 4: skinned glTF showcase",
                             24.0F, 44.0F, 30.0F, hud_quads);
-            const std::string stats =
-                std::format("{:.1f} fps ({:.2f} ms) - phys {:.2f} ms ({} balls) - ` console: drop N",
-                            fps_ema, 1000.0F / fps_ema, phys_ms_ema, balls.size());
+            const std::string stats = std::format(
+                "{:.1f} fps ({:.2f} ms) - phys {:.2f} ms ({} balls){} - ` console: drop N, pause",
+                fps_ema, 1000.0F / fps_ema, phys_ms_ema, balls.size(),
+                clock.paused()      ? " [PAUSED]"
+                : clock.time_scale() != 1.0 ? std::format(" [x{:.2f}]", clock.time_scale())
+                                            : "");
             ui::layout_text(*atlas_result, stats, 24.0F, 74.0F, 20.0F, hud_quads);
             ui::layout_text(*atlas_result,
                             audio_eng ? "CPU pose eval -> GPU compute skinning | audio on"
@@ -888,19 +917,21 @@ int main() {
         const float cam_radius = static_cast<float>(cvars.get_float("cam_radius", 5.6));
         const float anim_speed = static_cast<float>(cvars.get_float("anim_speed", 1.0));
         const float angle = t * 0.22F;
-        const math::Vector4 eye{cam_radius * std::sin(angle), 2.1F,
-                                cam_radius * std::cos(angle), 0};
-        const math::Matrix4x4 view =
-            math::Matrix4x4::look_at_rh(eye, {0, 0.9F, 0, 0}, {0, 1, 0, 0});
-        const math::Matrix4x4 proj = math::Matrix4x4::perspective_vulkan(
-            1.0472F, static_cast<float>(extent.width) / static_cast<float>(extent.height), 0.1F);
-        const math::Matrix4x4 vp = proj * view;
+        core::Camera camera =
+            core::Camera::look_at({cam_radius * std::sin(angle), 2.1F,
+                                   cam_radius * std::cos(angle), 1.0F},
+                                  {0, 0.9F, 0, 1.0F}, {0, 1, 0, 0});
+        camera.aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
+        const math::Vector4 eye = camera.position;
+        const math::Matrix4x4 view = camera.view();
+        const math::Matrix4x4 proj = camera.proj();
+        const math::Matrix4x4 vp = camera.view_proj();
 
         if (audio_eng) {
-            const math::Vector4 fwd = (math::Vector4{0, 0.9F, 0, 0} - eye).normalized3();
+            const math::Vector4 fwd = camera.forward();
             audio_eng->set_listener({.x = eye.x, .y = eye.y, .z = eye.z},
                                     {.x = fwd.x, .y = fwd.y, .z = fwd.z}, {.x = 0, .y = 1, .z = 0});
-            audio_eng->update(dt, false);
+            audio_eng->update(dt, clock.paused());
         }
 
         FrameUBO ubo{};
@@ -925,18 +956,16 @@ int main() {
                 c.pose.size() * sizeof(math::Matrix4x4)));
         }
 
-        // Fixed-step physics on the task graph; render with interpolation:
-        // x = a * current + (1-a) * previous (Plan §11.4).
-        phys_accum = std::min(phys_accum + dt, 0.25F);
+        // Fixed-step physics on the task graph, ticked by the game clock
+        // (§4.5/§11.4); render interpolates between tick snapshots.
         const auto phys_t0 = std::chrono::steady_clock::now();
-        while (phys_accum >= phys_dt) {
-            phys_world->step(phys_dt);
-            phys_accum -= phys_dt;
+        for (std::uint32_t i = 0; i < sim_ticks; ++i) {
+            phys_world->step(static_cast<float>(clock.tick_dt()));
         }
         phys_ms_ema = phys_ms_ema * 0.9F +
                       std::chrono::duration<float, std::milli>(
                           std::chrono::steady_clock::now() - phys_t0).count() * 0.1F;
-        const float phys_alpha = phys_accum / phys_dt;
+        const float phys_alpha = static_cast<float>(clock.tick_alpha());
         ball_models.clear();
         ball_models.reserve(balls.size());
         for (const auto b : balls) {

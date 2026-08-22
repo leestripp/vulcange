@@ -79,6 +79,8 @@ add_executable(vge_tests
     audio_tests.cpp
     plugin_tests.cpp
     config_tests.cpp
+    core_tests.cpp
+    input_tests.cpp
     anim_tests.cpp
     ${VGE_TEST_SHADERS}
 )
@@ -95,7 +97,7 @@ foreach(p echo_v1 echo_v2 bad_version)
 endforeach()
 add_dependencies(vge_tests test_plugin_echo_v1 test_plugin_echo_v2 test_plugin_bad_version)
 
-target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui vge::audio vge::plugin vge::config doctest::doctest vge_warnings)
+target_link_libraries(vge_tests PRIVATE vge::math vge::async vge::platform vge::gpu vge::render vge::physics vge::anim vge::asset vge::ui vge::audio vge::plugin vge::config vge::core doctest::doctest vge_warnings)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(VGE_ASSET_DIR "${CMAKE_BINARY_DIR}/assets")
 target_compile_definitions(vge_tests PRIVATE VGE_TEST_PLUGIN_DIR="${CMAKE_CURRENT_BINARY_DIR}/plugins")

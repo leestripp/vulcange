@@ -100,6 +100,7 @@ FetchContent_Declare(miniaudio
 FetchContent_MakeAvailable(miniaudio)
 
 add_subdirectory(engine/math)
+add_subdirectory(engine/core)
 add_subdirectory(engine/async)
 add_subdirectory(engine/platform)
 add_subdirectory(engine/gpu)
