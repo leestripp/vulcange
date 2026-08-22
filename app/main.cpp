@@ -2,14 +2,17 @@
 // Loads Fox (Walk), CesiumMan and BrainStem via the fastgltf importer
 // (vge::asset), evaluates skeletal animation on the CPU (vge::anim),
 // skins on the GPU (compute LBS) and draws through the deferred
-// G-Buffer chain next to a meshlet ground plane. Close the window or
-// press ESC to quit.
+// G-Buffer chain next to a meshlet ground plane. Jolt physics
+// props (Plan §11) drop onto the ground, stepped at 60 Hz on the
+// task graph with interpolated rendering; open the console (`)
+// and type 'drop 64' for more. Close the window or ESC to quit.
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numbers>
 #include <print>
 #include <vector>
 
@@ -17,9 +20,11 @@
 #include <GLFW/glfw3.h>
 
 #include <vge/anim/animation.hpp>
+#include <vge/async/task_system.hpp>
 #include <vge/asset/gltf.hpp>
 #include <vge/gpu/gpu.hpp>
 #include <vge/math/math.hpp>
+#include <vge/physics/physics.hpp>
 #include <vge/platform/window.hpp>
 #include <vge/render/bindless_table.hpp>
 #include <vge/render/csm.hpp>
@@ -268,6 +273,65 @@ int main() {
         render::MeshletSet::create(*alloc, ground_verts, ground_idx, "ground");
     if (!mesh_ground) return 1;
 
+    // Unit UV-sphere (pos3 normal3 uv2, radius 1) shared by all physics balls;
+    // the per-ball model matrix scales it to ball_radius.
+    std::vector<float> ball_verts;
+    std::vector<std::uint32_t> ball_idx;
+    {
+        constexpr int seg = 16, rings = 8;
+        constexpr float pi = std::numbers::pi_v<float>;
+        for (int r = 0; r <= rings; ++r) {
+            const float theta = pi * static_cast<float>(r) / static_cast<float>(rings);
+            const float st = std::sin(theta), ct = std::cos(theta);
+            for (int s = 0; s <= seg; ++s) {
+                const float phi = 2.0F * pi * static_cast<float>(s) / static_cast<float>(seg);
+                const float x = st * std::cos(phi), z = st * std::sin(phi);
+                ball_verts.insert(ball_verts.end(),
+                                  {x, ct, z, x, ct, z,
+                                   static_cast<float>(s) / static_cast<float>(seg),
+                                   static_cast<float>(r) / static_cast<float>(rings)});
+            }
+        }
+        for (int r = 0; r < rings; ++r) {
+            for (int s = 0; s < seg; ++s) {
+                const auto a = static_cast<std::uint32_t>(r * (seg + 1) + s);
+                const auto b = a + static_cast<std::uint32_t>(seg + 1);
+                ball_idx.insert(ball_idx.end(), {a, b, a + 1, a + 1, b, b + 1});
+            }
+        }
+    }
+    auto mesh_ball =
+        render::MeshletSet::create(*alloc, ball_verts, ball_idx, "ball_sphere");
+    if (!mesh_ball) return 1;
+
+    // ---- Physics props (Plan §11): Jolt world stepped on the task graph ----
+    async::TaskSystem task_pool;
+    auto phys_world = physics::PhysicsWorld::create(task_pool);
+    if (!phys_world) {
+        std::println(stderr, "physics init failed: {}", phys_world.error());
+        return 1;
+    }
+    // Static floor matching the render ground plane (top at y = 0).
+    (void)phys_world->add_static_box({h, 1.0F, h, 0.0F}, {0.0F, -1.0F, 0.0F, 1.0F});
+
+    constexpr float ball_radius = 0.30F;
+    constexpr std::size_t max_balls = 512;
+    std::vector<physics::BodyHandle> balls;
+    auto drop_balls = [&](int n) {
+        const std::size_t base = balls.size();
+        for (int i = 0; i < n && balls.size() < max_balls; ++i) {
+            const std::size_t k = base + static_cast<std::size_t>(i);
+            const float gx = static_cast<float>(k % 4) - 1.5F;
+            const float gz = static_cast<float>((k / 4) % 4) - 1.5F;
+            const float gy =
+                2.0F + static_cast<float>(k / 16) * (2.0F * ball_radius + 0.05F);
+            balls.push_back(phys_world->add_dynamic_sphere(
+                ball_radius,
+                {gx * (2.2F * ball_radius), gy, -3.2F + gz * (2.2F * ball_radius), 1.0F}));
+        }
+    };
+    drop_balls(32); // an initial pile so physics load is visible from frame 0
+
     // ---- Per-frame resources ----
     auto frame_ubo = gpu::Buffer::create(*alloc, {.size = sizeof(FrameUBO),
                                                   .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -429,6 +493,7 @@ int main() {
     auto fox_tex = solid_texture(206, 120, 52, "fox_orange");
     auto cesium_tex = solid_texture(120, 140, 180, "cesium_blue");
     auto brain_tex = solid_texture(150, 168, 140, "brainstem_sage");
+    auto ball_tex = solid_texture(196, 64, 64, "ball_red");
 
     // ---- HUD: MSDF font atlas + dynamic quad batch (Plan §15) ----
     auto atlas_result = ui::build_font_atlas("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
@@ -592,7 +657,9 @@ int main() {
     std::uint32_t hud_quad_buf_idx = 0;
     std::uint32_t hud_atlas_idx = 0;
     std::uint32_t ground_tex_index = 0;
+    std::uint32_t ball_tex_index = 0;
     std::uint32_t scene_tex_index = 0;
+    std::vector<math::Matrix4x4> ball_models; // per-frame interpolated transforms
 
     auto draw_ground = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
                            std::uint32_t buf_base) {
@@ -614,6 +681,33 @@ int main() {
                                VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
         draw_mesh_tasks(ctx.cmd, (mesh_ground->meshlet_count() + 31) / 32, 1, 1);
+    };
+
+    // Physics balls: one meshlet draw per ball, model = interpolated physics
+    // transform (ball_models is refreshed per frame before pass recording).
+    auto draw_balls = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
+                          std::uint32_t buf_base) {
+        MeshletPush push{};
+        push.texture_index = ball_tex_index;
+        push.meshlet_count = mesh_ball->meshlet_count();
+        push.meshlet_buf = buf_base + 0;
+        push.vertex_buf = buf_base + 1;
+        push.vidx_buf = buf_base + 2;
+        push.tidx_buf = buf_base + 3;
+        push.hiz_tex = invalid_index;
+        push.stats_buf = invalid_index;
+        push.lod_buf = invalid_index;
+        push.lod_threshold = 0.0F;
+        push.lod_px_factor = 0.0F;
+        const auto groups = (mesh_ball->meshlet_count() + 31) / 32;
+        for (const auto& m : ball_models) {
+            std::memcpy(push.model, m.cols, sizeof(push.model));
+            vkCmdPushConstants(ctx.cmd, pipe.layout(),
+                               VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT |
+                                   VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
+            draw_mesh_tasks(ctx.cmd, groups, 1, 1);
+        }
     };
 
     auto draw_character = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
@@ -702,6 +796,15 @@ int main() {
                                            args.empty() ? "/tmp/vge_console_shot.ppm" : args[0];
                                        con.print("screenshot queued: " + shot_request);
                                    });
+    (void)console.register_command("drop", "drop [n] - drop n physics balls (max 512)",
+                                   [&](std::span<const std::string> args, config::Console& con) {
+                                       const int n =
+                                           args.empty() ? 8 : std::atoi(args[0].c_str());
+                                       const std::size_t before = balls.size();
+                                       drop_balls(n);
+                                       con.print(std::format("dropped {} ball(s), {} total",
+                                                             balls.size() - before, balls.size()));
+                                   });
     (void)console.register_command("quit", "close the window",
                                    [&](std::span<const std::string>, config::Console&) {
                                        glfwSetWindowShouldClose(win->handle(), GLFW_TRUE);
@@ -716,6 +819,9 @@ int main() {
     auto prev_frame = t0;
     float fps_ema = 60.0F;
     std::uint64_t frame_number = 0;
+    constexpr float phys_dt = 1.0F / 60.0F; // fixed step (Plan §11.4)
+    float phys_accum = 0.0F;
+    float phys_ms_ema = 0.0F;
 
     while (!win->should_close()) {
         platform::Window::poll_events();
@@ -735,8 +841,8 @@ int main() {
             ui::layout_text(*atlas_result, "vulcanGE - Phase 4: skinned glTF showcase",
                             24.0F, 44.0F, 30.0F, hud_quads);
             const std::string stats =
-                std::format("{:.1f} fps ({:.2f} ms) - Fox | CesiumMan | BrainStem",
-                            fps_ema, 1000.0F / fps_ema);
+                std::format("{:.1f} fps ({:.2f} ms) - phys {:.2f} ms ({} balls) - ` console: drop N",
+                            fps_ema, 1000.0F / fps_ema, phys_ms_ema, balls.size());
             ui::layout_text(*atlas_result, stats, 24.0F, 74.0F, 20.0F, hud_quads);
             ui::layout_text(*atlas_result,
                             audio_eng ? "CPU pose eval -> GPU compute skinning | audio on"
@@ -817,6 +923,25 @@ int main() {
             (void)c.palette_buf.write(std::span<const std::byte>(
                 reinterpret_cast<const std::byte*>(c.pose.data()),
                 c.pose.size() * sizeof(math::Matrix4x4)));
+        }
+
+        // Fixed-step physics on the task graph; render with interpolation:
+        // x = a * current + (1-a) * previous (Plan §11.4).
+        phys_accum = std::min(phys_accum + dt, 0.25F);
+        const auto phys_t0 = std::chrono::steady_clock::now();
+        while (phys_accum >= phys_dt) {
+            phys_world->step(phys_dt);
+            phys_accum -= phys_dt;
+        }
+        phys_ms_ema = phys_ms_ema * 0.9F +
+                      std::chrono::duration<float, std::milli>(
+                          std::chrono::steady_clock::now() - phys_t0).count() * 0.1F;
+        const float phys_alpha = phys_accum / phys_dt;
+        ball_models.clear();
+        ball_models.reserve(balls.size());
+        for (const auto b : balls) {
+            const math::Vector4 pos = phys_world->interpolated_position(b, phys_alpha);
+            ball_models.push_back(trs({pos.x, pos.y, pos.z, 0}, 0.0F, ball_radius));
         }
 
         std::uint32_t image_index = 0;
@@ -912,6 +1037,7 @@ int main() {
                                                          prepass_pipeline->layout(), 0, 1, &set, 0,
                                                          nullptr);
                                  draw_ground(ctx, *prepass_pipeline, 0);
+                                 draw_balls(ctx, *prepass_pipeline, 4);
                                  vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                    skinned_prepass_pipeline->handle());
                                  vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -941,6 +1067,7 @@ int main() {
                                                          gbuffer_pipeline->layout(), 0, 1, &set, 0,
                                                          nullptr);
                                  draw_ground(ctx, *gbuffer_pipeline, 0);
+                                 draw_balls(ctx, *gbuffer_pipeline, 4);
                                  vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                    skinned_pipeline->handle());
                                  vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1037,6 +1164,12 @@ int main() {
                       mesh_ground->vertex_count() * render::vertex_floats * sizeof(float));
         (void)reg_buf(mesh_ground->vertex_indices_buffer(), VK_WHOLE_SIZE);
         (void)reg_buf(mesh_ground->triangle_indices_buffer(), VK_WHOLE_SIZE);
+        (void)reg_buf(mesh_ball->meshlet_buffer(),
+                      mesh_ball->meshlet_count() * sizeof(render::GpuMeshlet));
+        (void)reg_buf(mesh_ball->vertex_buffer(),
+                      mesh_ball->vertex_count() * render::vertex_floats * sizeof(float));
+        (void)reg_buf(mesh_ball->vertex_indices_buffer(), VK_WHOLE_SIZE);
+        (void)reg_buf(mesh_ball->triangle_indices_buffer(), VK_WHOLE_SIZE);
         for (auto& c : characters) {
             c.i_bind = reg_buf(c.bind_vert_buf.handle(), VK_WHOLE_SIZE);
             c.i_skin = reg_buf(c.skin_attr_buf.handle(), VK_WHOLE_SIZE);
@@ -1051,6 +1184,7 @@ int main() {
             return idx;
         };
         ground_tex_index = reg_tex(ground_tex.view());
+        ball_tex_index = reg_tex(ball_tex.view());
         characters[0].tex_index = reg_tex(fox_tex.view());
         characters[1].tex_index = reg_tex(cesium_tex.view());
         characters[2].tex_index = reg_tex(brain_tex.view());
