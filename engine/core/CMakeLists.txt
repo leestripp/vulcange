@@ -1,8 +1,9 @@
-# Core architecture (Plan §4): game clock, camera. No GPU/GLFW deps — pure
+# Core architecture (Plan §4): game clock, camera, scene graph. No GPU/GLFW
 # math-level systems other modules (and tests) can use headless.
 add_library(vge_core STATIC
     src/clock.cpp
     src/camera.cpp
+    src/scene.cpp
 )
 add_library(vge::core ALIAS vge_core)
 target_include_directories(vge_core PUBLIC include)

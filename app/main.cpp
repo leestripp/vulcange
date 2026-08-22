@@ -23,6 +23,7 @@
 #include <vge/async/task_system.hpp>
 #include <vge/core/camera.hpp>
 #include <vge/core/clock.hpp>
+#include <vge/core/scene.hpp>
 #include <vge/asset/gltf.hpp>
 #include <vge/gpu/gpu.hpp>
 #include <vge/math/math.hpp>
@@ -126,7 +127,8 @@ struct Character {
     gpu::Buffer out_vert_buf;
     gpu::Buffer index_buf;
     std::vector<math::Matrix4x4> pose;
-    math::Matrix4x4 model = math::Matrix4x4::identity();
+    math::Matrix4x4 model = math::Matrix4x4::identity(); // initial local
+    core::NodeId node = core::invalid_node;              // scene graph node
     std::uint32_t vertex_count = 0;
     std::uint32_t index_count = 0;
     float speed = 1.0F;
@@ -227,6 +229,7 @@ int main() {
     };
 
     std::vector<Character> characters;
+    core::SceneGraph scene; // §4.2 flat hierarchy: ground/chars/balls
     // Fox is authored ~100x real size with no scale node; shrink + lay along X.
     characters.push_back(load_character("Fox/Fox.glb", 1, // "Walk"
                                         trs({-2.6F, 0.0F, 0.0F, 0}, 1.35F, 0.022F),
@@ -237,6 +240,9 @@ int main() {
     characters.push_back(load_character("BrainStem/BrainStem.glb", 0,
                                         trs({2.3F, 0.0F, 0.1F, 0}, -0.5F, 1.0F),
                                         1.0F, 0.8F, "BrainStem"));
+    for (auto& c : characters) {
+        c.node = scene.create_node(core::invalid_node, c.model);
+    }
 
     // ---- Spatial audio (Plan §14): optional; silent when no device ----
     std::optional<audio::Engine> audio_eng;
@@ -317,9 +323,11 @@ int main() {
     // Static floor matching the render ground plane (top at y = 0).
     (void)phys_world->add_static_box({h, 1.0F, h, 0.0F}, {0.0F, -1.0F, 0.0F, 1.0F});
 
+    const core::NodeId ground_node = scene.create_node(); // identity
     constexpr float ball_radius = 0.30F;
     constexpr std::size_t max_balls = 512;
     std::vector<physics::BodyHandle> balls;
+    std::vector<core::NodeId> ball_nodes;
     auto drop_balls = [&](int n) {
         const std::size_t base = balls.size();
         for (int i = 0; i < n && balls.size() < max_balls; ++i) {
@@ -331,6 +339,7 @@ int main() {
             balls.push_back(phys_world->add_dynamic_sphere(
                 ball_radius,
                 {gx * (2.2F * ball_radius), gy, -3.2F + gz * (2.2F * ball_radius), 1.0F}));
+            ball_nodes.push_back(scene.create_node());
         }
     };
     drop_balls(32); // an initial pile so physics load is visible from frame 0
@@ -652,7 +661,6 @@ int main() {
     }
     std::vector<bool> image_presented(sc->image_count(), false);
 
-    const math::Matrix4x4 ground_model = math::Matrix4x4::identity();
     const math::Vector4 light_dir = math::Vector4{0.30F, -1.0F, -0.35F, 0}.normalized3();
     render::FrameGraph fg;
 
@@ -662,12 +670,12 @@ int main() {
     std::uint32_t ground_tex_index = 0;
     std::uint32_t ball_tex_index = 0;
     std::uint32_t scene_tex_index = 0;
-    std::vector<math::Matrix4x4> ball_models; // per-frame interpolated transforms
+    std::uint32_t scene_updated = 0; // nodes recomputed by update_world()
 
     auto draw_ground = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
                            std::uint32_t buf_base) {
         MeshletPush push{};
-        std::memcpy(push.model, ground_model.cols, sizeof(push.model));
+        std::memcpy(push.model, scene.world(ground_node).cols, sizeof(push.model));
         push.texture_index = ground_tex_index;
         push.meshlet_count = mesh_ground->meshlet_count();
         push.meshlet_buf = buf_base + 0;
@@ -703,8 +711,8 @@ int main() {
         push.lod_threshold = 0.0F;
         push.lod_px_factor = 0.0F;
         const auto groups = (mesh_ball->meshlet_count() + 31) / 32;
-        for (const auto& m : ball_models) {
-            std::memcpy(push.model, m.cols, sizeof(push.model));
+        for (const core::NodeId n : ball_nodes) {
+            std::memcpy(push.model, scene.world(n).cols, sizeof(push.model));
             vkCmdPushConstants(ctx.cmd, pipe.layout(),
                                VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT |
                                    VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -716,7 +724,7 @@ int main() {
     auto draw_character = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
                               const Character& c) {
         SkinnedPush push{};
-        std::memcpy(push.model, c.model.cols, sizeof(push.model));
+        std::memcpy(push.model, scene.world(c.node).cols, sizeof(push.model));
         push.texture_index = c.tex_index;
         push.vert_buf = c.i_out;
         push.index_buf = c.i_index;
@@ -867,8 +875,10 @@ int main() {
             ui::layout_text(*atlas_result, "vulcanGE - Phase 4: skinned glTF showcase",
                             24.0F, 44.0F, 30.0F, hud_quads);
             const std::string stats = std::format(
-                "{:.1f} fps ({:.2f} ms) - phys {:.2f} ms ({} balls){} - ` console: drop N, pause",
-                fps_ema, 1000.0F / fps_ema, phys_ms_ema, balls.size(),
+                "{:.1f} fps ({:.2f} ms) - phys {:.2f} ms ({} balls) - scene {}/{}{}"
+                " - ` console: drop N, pause",
+                fps_ema, 1000.0F / fps_ema, phys_ms_ema, balls.size(), scene_updated,
+                scene.size(),
                 clock.paused()      ? " [PAUSED]"
                 : clock.time_scale() != 1.0 ? std::format(" [x{:.2f}]", clock.time_scale())
                                             : "");
@@ -966,12 +976,11 @@ int main() {
                       std::chrono::duration<float, std::milli>(
                           std::chrono::steady_clock::now() - phys_t0).count() * 0.1F;
         const float phys_alpha = static_cast<float>(clock.tick_alpha());
-        ball_models.clear();
-        ball_models.reserve(balls.size());
-        for (const auto b : balls) {
-            const math::Vector4 pos = phys_world->interpolated_position(b, phys_alpha);
-            ball_models.push_back(trs({pos.x, pos.y, pos.z, 0}, 0.0F, ball_radius));
+        for (std::size_t i = 0; i < balls.size(); ++i) {
+            const math::Vector4 pos = phys_world->interpolated_position(balls[i], phys_alpha);
+            scene.set_local(ball_nodes[i], trs({pos.x, pos.y, pos.z, 0}, 0.0F, ball_radius));
         }
+        scene_updated = scene.update_world(); // single flat pass (§4.2)
 
         std::uint32_t image_index = 0;
         const VkResult ar =

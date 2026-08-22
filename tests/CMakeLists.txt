@@ -80,6 +80,7 @@ add_executable(vge_tests
     plugin_tests.cpp
     config_tests.cpp
     core_tests.cpp
+    scene_tests.cpp
     input_tests.cpp
     anim_tests.cpp
     ${VGE_TEST_SHADERS}
