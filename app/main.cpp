@@ -23,6 +23,7 @@
 #include <vge/async/task_system.hpp>
 #include <vge/core/camera.hpp>
 #include <vge/core/clock.hpp>
+#include <vge/core/event_bus.hpp>
 #include <vge/core/profiler.hpp>
 #include <vge/core/scene.hpp>
 #include <vge/asset/gltf.hpp>
@@ -754,6 +755,10 @@ int main() {
         const char* e = std::getenv("VGE_SHOT_PATH");
         return e != nullptr ? e : "/tmp/vge_shot.ppm";
     }();
+    const int kick_frame = [] { // test hook: auto-kick at frame N
+        const char* e = std::getenv("VGE_KICK_FRAME");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
 
     // ---- Dev console overlay (Plan §17.5 on the §15.2 MSDF HUD) ----
     config::CvarRegistry cvars;
@@ -849,6 +854,40 @@ int main() {
         "Gameplay", "Quit", {{platform::InputSource::key, GLFW_KEY_ESCAPE}});
     const platform::ActionId act_drop = input.define_action(
         "Gameplay", "DropBalls", {{platform::InputSource::key, GLFW_KEY_B}});
+    const platform::ActionId act_kick = input.define_action(
+        "Gameplay", "Kick", {{platform::InputSource::key, GLFW_KEY_SPACE}});
+
+    math::Vector4 last_eye{0.0F, 2.1F, 5.6F, 1.0F}; // kick origin (last camera pos)
+
+    // ---- Event bus (§17.2): input -> gameplay effects decoupling ----
+    struct KickEvent {
+        math::Vector4 origin;
+        float strength = 600.0F; // kg*m/s at 1 m (r=0.3 ball ~113 kg)
+    };
+    core::EventBus events;
+    std::vector<audio::Voice> one_shots;
+    auto kick_sub = events.subscribe<KickEvent>([&](const KickEvent& e) {
+        for (const auto b : balls) {
+            const math::Vector4 pos = phys_world->position(b);
+            const math::Vector4 delta = pos - e.origin;
+            const float dist = std::max(delta.length3_squared(), 1.0F); // |d|^2
+            const math::Vector4 dir = (delta + math::Vector4{0, 1.0F, 0, 0}).normalized3();
+            phys_world->apply_impulse(b, dir * (e.strength / dist));
+        }
+        if (audio_eng) {
+            const auto thud = audio::Clip::sine(90.0F, 0.18F);
+            if (auto v = audio_eng->play(thud, {.bus = audio::Bus::sfx,
+                                                .spatial = false, .gain = 0.25F});
+                v.has_value()) {
+                one_shots.push_back(std::move(*v));
+            }
+        }
+    });
+    (void)console.register_command("kick", "radial impulse on all balls from the camera",
+                                   [&](std::span<const std::string>, config::Console& con) {
+                                       events.publish(KickEvent{last_eye});
+                                       con.print("kick!");
+                                   });
 
     std::println("rendering — close the window or press ESC to quit");
     const auto t0 = std::chrono::steady_clock::now();
@@ -866,6 +905,9 @@ int main() {
         }
         if (!console_open && !console_was_open && input.pressed(act_drop)) {
             drop_balls(8);
+        }
+        if (!console_open && !console_was_open && input.pressed(act_kick)) {
+            events.publish(KickEvent{last_eye});
         }
 
         const auto frame_now = std::chrono::steady_clock::now();
@@ -968,6 +1010,8 @@ int main() {
                                   {0, 0.9F, 0, 1.0F}, {0, 1, 0, 0});
         camera.aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
         const math::Vector4 eye = camera.position;
+        last_eye = eye;
+        std::erase_if(one_shots, [](const audio::Voice& v) { return !v.playing(); });
         const math::Matrix4x4 view = camera.view();
         const math::Matrix4x4 proj = camera.proj();
         const math::Matrix4x4 vp = camera.view_proj();
@@ -1336,6 +1380,9 @@ int main() {
             capture_screenshot(*alloc, sc->image(image_index), sc->format(), extent,
                                shot_request.c_str());
             shot_request.clear();
+        }
+        if (kick_frame > 0 && frame_number == static_cast<std::uint64_t>(kick_frame)) {
+            events.publish(KickEvent{last_eye});
         }
         cpu_prof.end_frame();
         ++frame_number;

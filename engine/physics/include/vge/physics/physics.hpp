@@ -48,6 +48,10 @@ public:
     // previous dynamic positions before the step.
     void step(float dt);
 
+    // Instantaneous momentum change (kg*m/s) at the centre of mass; wakes
+    // the body. No-op on static bodies and invalid handles.
+    void apply_impulse(BodyHandle body, math::Vector4 impulse);
+
     [[nodiscard]] math::Vector4 position(BodyHandle body) const;
     [[nodiscard]] math::Vector4 previous_position(BodyHandle body) const;
     [[nodiscard]] math::Vector4 interpolated_position(BodyHandle body, float alpha) const;

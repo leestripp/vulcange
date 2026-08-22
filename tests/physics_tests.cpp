@@ -82,3 +82,29 @@ TEST_CASE("Physics: two stacked spheres separate-pile correctly") {
     CHECK(world->position(bottom).y == doctest::Approx(0.5).epsilon(0.03));
     CHECK(world->position(top).y == doctest::Approx(1.5).epsilon(0.05));
 }
+
+TEST_CASE("Physics: impulse launches a resting sphere (and wakes it)") {
+    async::TaskSystem pool;
+    auto world = physics::PhysicsWorld::create(pool);
+    REQUIRE(world.has_value());
+
+    (void)world->add_static_box({50.0F, 1.0F, 50.0F, 0.0F}, {0.0F, -1.0F, 0.0F, 1.0F});
+    const auto ball = world->add_dynamic_sphere(0.5F, {0.0F, 0.6F, 0.0F, 1.0F});
+
+    constexpr float dt = 1.0F / 60.0F;
+    for (int i = 0; i < 120; ++i) world->step(dt); // settle on the floor
+    const float rest_y = world->position(ball).y;
+    CHECK(rest_y == doctest::Approx(0.5).epsilon(0.05));
+
+    // Impulse straight up: sphere must gain height immediately. Note the
+    // magnitude: Jolt's default density makes an r=0.5 sphere ~523 kg, so
+    // a visible launch needs thousands of kg*m/s, not single digits.
+    world->apply_impulse(ball, {0.0F, 5000.0F, 0.0F, 0.0F});
+    for (int i = 0; i < 6; ++i) world->step(dt);
+    CHECK(world->position(ball).y > rest_y + 0.2F);
+
+    // Invalid handle is a no-op (no crash, no state change).
+    world->apply_impulse(physics::BodyHandle{0xDEADBEEFu}, {0, 100, 0, 0});
+    for (int i = 0; i < 30; ++i) world->step(dt);
+    CHECK(std::isfinite(world->position(ball).y));
+}

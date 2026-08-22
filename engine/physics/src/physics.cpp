@@ -1,6 +1,7 @@
 #include <vge/physics/physics.hpp>
 
 #include <unordered_map>
+#include <unordered_set>
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/Factory.h>
@@ -91,6 +92,10 @@ struct PhysicsWorld::Impl {
     ObjectLayerPairs obj_pairs;
     JPH::PhysicsSystem physics_system;
     std::unordered_map<std::uint32_t, math::Vector4> previous_positions;
+    // Live body ids. Jolt's BodyID(uint32) ctor asserts (debug SIGTRAP) on
+    // out-of-range indices, so handles must be validated BEFORE any Jolt
+    // call — IsAdded() cannot defend a garbage id.
+    std::unordered_set<std::uint32_t> live_bodies;
 };
 
 PhysicsWorld::PhysicsWorld(async::TaskSystem& pool) : impl_(std::make_unique<Impl>(pool)) {}
@@ -112,6 +117,7 @@ BodyHandle PhysicsWorld::add_static_box(math::Vector4 half_extents, math::Vector
     const JPH::BodyID id =
         impl_->physics_system.GetBodyInterface().CreateAndAddBody(
             settings, JPH::EActivation::DontActivate);
+    impl_->live_bodies.insert(id.GetIndexAndSequenceNumber());
     return {id.GetIndexAndSequenceNumber()};
 }
 
@@ -124,6 +130,7 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(float radius, math::Vector4 position
     const JPH::BodyID id =
         impl_->physics_system.GetBodyInterface().CreateAndAddBody(settings,
                                                                   JPH::EActivation::Activate);
+    impl_->live_bodies.insert(id.GetIndexAndSequenceNumber());
     return {id.GetIndexAndSequenceNumber()};
 }
 
@@ -142,6 +149,14 @@ void PhysicsWorld::step(float dt) {
                                               position({id.GetIndexAndSequenceNumber()}));
     }
     (void)bodies;
+}
+
+void PhysicsWorld::apply_impulse(BodyHandle body, math::Vector4 impulse) {
+    if (!impl_->live_bodies.contains(body.id)) return; // see live_bodies note
+    JPH::BodyInterface& bodies = impl_->physics_system.GetBodyInterface();
+    const JPH::BodyID id(body.id);
+    bodies.ActivateBody(id); // sleeping bodies ignore impulses
+    bodies.AddImpulse(id, JPH::Vec3(impulse.x, impulse.y, impulse.z));
 }
 
 math::Vector4 PhysicsWorld::position(BodyHandle body) const {
