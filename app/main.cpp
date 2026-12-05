@@ -70,6 +70,17 @@ struct MeshletPush {
     float lod_px_factor;
 };
 
+struct ShadowPush { // shadow.task/mesh caster block (same layout as shadow_tests)
+    float model[16];
+    std::uint32_t meshlet_count;
+    std::uint32_t meshlet_buf;
+    std::uint32_t vertex_buf;
+    std::uint32_t vidx_buf;
+    std::uint32_t tidx_buf;
+    std::uint32_t light_buf;
+    std::uint32_t cascade_index;
+};
+
 struct SkinningPush {
     std::uint32_t bind_vert_buf;
     std::uint32_t skin_attr_buf;
@@ -101,6 +112,9 @@ struct LightingPush {
 };
 
 constexpr std::uint32_t invalid_index = 0xFFFFFFFFu;
+constexpr std::uint32_t shadow_atlas_size = 4096;
+constexpr std::uint32_t cascade_size = shadow_atlas_size / 2;
+constexpr std::size_t light_uints_per_cascade = 40; // light_vp(16) + 6 planes(24)
 
 void set_viewport_scissor(VkCommandBuffer cmd, VkExtent2D e) {
     const VkViewport vp{0, 0, static_cast<float>(e.width), static_cast<float>(e.height), 0, 1};
@@ -348,6 +362,11 @@ int main() {
     drop_balls(32); // an initial pile so physics load is visible from frame 0
 
     // ---- Per-frame resources ----
+    auto light_buf = gpu::Buffer::create(
+        *alloc, {.size = render::max_shadow_cascades * light_uints_per_cascade * 4,
+                 .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 .host_visible = true, .debug_name = "csm_cascades"});
+    if (!light_buf) return 1;
     auto frame_ubo = gpu::Buffer::create(*alloc, {.size = sizeof(FrameUBO),
                                                   .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                                                   .host_visible = true,
@@ -563,6 +582,8 @@ int main() {
     auto fullscreen_vs = load_module("fullscreen.vert.spv");
     auto lighting_fs = load_module("lighting.frag.spv");
     auto present_fs = load_module("present.frag.spv");
+    auto shadow_task = load_module("shadow.task.spv");
+    auto shadow_mesh = load_module("shadow.mesh.spv");
     auto ui_vs = load_module("ui.vert.spv");
     auto ui_fs = load_module("ui_msdf.frag.spv");
 
@@ -570,6 +591,9 @@ int main() {
         .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT |
                       VK_SHADER_STAGE_FRAGMENT_BIT,
         .offset = 0, .size = sizeof(MeshletPush)};
+    const VkPushConstantRange shadow_push_range{
+        .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT,
+        .offset = 0, .size = sizeof(ShadowPush)};
     const VkPushConstantRange skinning_push_range{
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = sizeof(SkinningPush)};
     const VkPushConstantRange skinned_push_range{
@@ -583,6 +607,14 @@ int main() {
         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         .offset = 0, .size = 16};
 
+    auto shadow_pipeline = gpu::GraphicsPipeline::create(
+        *dev, {.task = &shadow_task, .mesh = &shadow_mesh,
+               .set_layouts = {bindless->layout()},
+               .push_constant_ranges = {shadow_push_range},
+               .depth_format = VK_FORMAT_D32_SFLOAT,
+               .depth_test = true, .depth_write = true,
+               .cull_mode = VK_CULL_MODE_NONE,
+               .debug_name = "csm_casters"});
     auto skinning_pipeline = gpu::ComputePipeline::create(
         *dev, {.shader = &skinning_cs,
                .set_layouts = {bindless->layout()},
@@ -648,7 +680,7 @@ int main() {
                .cull_mode = VK_CULL_MODE_NONE,
                .blend = gpu::BlendMode::alpha,
                .debug_name = "hud_ui"});
-    if (!skinning_pipeline || !prepass_pipeline || !skinned_prepass_pipeline ||
+    if (!shadow_pipeline || !skinning_pipeline || !prepass_pipeline || !skinned_prepass_pipeline ||
         !gbuffer_pipeline || !skinned_pipeline ||
         !lighting_pipeline || !present_pipeline || !ui_pipeline) {
         std::println(stderr, "pipeline creation failed");
@@ -678,6 +710,7 @@ int main() {
 
     LightingPush lighting_push{};
     std::uint32_t hud_quad_buf_idx = 0;
+    std::uint32_t light_buf_idx = 0;
     std::uint32_t hud_atlas_idx = 0;
     std::uint32_t ground_tex_index = 0;
     std::uint32_t ball_tex_index = 0;
@@ -731,6 +764,25 @@ int main() {
                                0, sizeof(push), &push);
             draw_mesh_tasks(ctx.cmd, groups, 1, 1);
         }
+    };
+
+    // CSM caster draw: one meshlet draw per cascade quadrant (§6.1).
+    auto draw_caster = [&](const render::PassContext& ctx, const render::MeshletSet& mesh,
+                           const math::Matrix4x4& mdl, std::uint32_t buf_base,
+                           std::uint32_t light_idx, std::uint32_t cascade) {
+        ShadowPush push{};
+        std::memcpy(push.model, mdl.cols, sizeof(push.model));
+        push.meshlet_count = mesh.meshlet_count();
+        push.meshlet_buf = buf_base + 0;
+        push.vertex_buf = buf_base + 1;
+        push.vidx_buf = buf_base + 2;
+        push.tidx_buf = buf_base + 3;
+        push.light_buf = light_idx;
+        push.cascade_index = cascade;
+        vkCmdPushConstants(ctx.cmd, shadow_pipeline->layout(),
+                           VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
+                           sizeof(push), &push);
+        draw_mesh_tasks(ctx.cmd, (mesh.meshlet_count() + 31) / 32, 1, 1);
     };
 
     auto draw_character = [&](const render::PassContext& ctx, const gpu::GraphicsPipeline& pipe,
@@ -1074,6 +1126,22 @@ int main() {
         (void)frame_ubo->write(
             std::span<const std::byte>(reinterpret_cast<const std::byte*>(&ubo), sizeof(ubo)));
 
+        // CSM cascades follow the orbiting camera (§6.1 log splits).
+        const auto cascades = render::compute_shadow_cascades(
+            vp.inverse(), camera.near_plane, 30.0F, light_dir, render::max_shadow_cascades);
+        std::vector<std::uint32_t> light_data(cascades.size() * light_uints_per_cascade);
+        for (std::size_t i = 0; i < cascades.size(); ++i) {
+            std::uint32_t* dst = light_data.data() + i * light_uints_per_cascade;
+            std::memcpy(dst, &cascades[i].light_vp.cols[0].x, sizeof(float) * 16);
+            for (std::size_t pl = 0; pl < 6; ++pl) {
+                std::memcpy(dst + 16 + pl * 4, &cascades[i].frustum_planes[pl],
+                            sizeof(float) * 4);
+            }
+            lighting_push.splits[i] = cascades[i].split_distance;
+        }
+        (void)light_buf->write(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(light_data.data()), light_data.size() * 4));
+
         // CPU pose evaluation -> palette upload (per character).
         auto anim_zone = cpu_prof.scope("anim_pose");
         for (auto& c : characters) {
@@ -1209,6 +1277,45 @@ int main() {
                                  }
                              });
 
+        // Pass 2.5: CSM atlas — meshlet casters (ground + balls), 4 quadrant
+        // viewports in one pass. Skinned characters receive but don't cast
+        // yet (needs a skinned caster path).
+        const render::TextureHandle shadow_atlas = fg.create_texture(
+            "csm_atlas", {.width = shadow_atlas_size, .height = shadow_atlas_size,
+                          .format = VK_FORMAT_D32_SFLOAT});
+        const render::Attachment atlas_clear{
+            .texture = shadow_atlas, .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .clear = {.depthStencil = {.depth = 0.0F}}};
+        fg.add_graphics_pass("csm_casters", {}, {}, atlas_clear,
+                             [&](const render::PassContext& ctx) {
+                                 vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                   shadow_pipeline->handle());
+                                 const VkDescriptorSet set = bindless->set();
+                                 vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                         shadow_pipeline->layout(), 0, 1, &set, 0,
+                                                         nullptr);
+                                 for (std::uint32_t c = 0; c < render::max_shadow_cascades; ++c) {
+                                     const std::uint32_t qx = (c % 2) * cascade_size;
+                                     const std::uint32_t qy = (c / 2) * cascade_size;
+                                     const VkViewport cvp{static_cast<float>(qx),
+                                                          static_cast<float>(qy),
+                                                          static_cast<float>(cascade_size),
+                                                          static_cast<float>(cascade_size), 0, 1};
+                                     const VkRect2D csc{{static_cast<std::int32_t>(qx),
+                                                         static_cast<std::int32_t>(qy)},
+                                                        {cascade_size, cascade_size}};
+                                     vkCmdSetViewport(ctx.cmd, 0, 1, &cvp);
+                                     vkCmdSetScissor(ctx.cmd, 0, 1, &csc);
+                                     draw_caster(ctx, *mesh_ground, scene.world(ground_node), 0,
+                                                 light_buf_idx, c);
+                                     for (const core::NodeId n : ball_nodes) {
+                                         draw_caster(ctx, *mesh_ball, scene.world(n), 4,
+                                                     light_buf_idx, c);
+                                     }
+                                 }
+                             });
+
         // Pass 3: G-Buffer (ground + characters).
         const std::array gbuffer_atts{
             render::Attachment{.texture = gb_normal, .clear = {.color = {{0, 0, 0, 0}}}},
@@ -1240,7 +1347,7 @@ int main() {
                              });
 
         // Pass 4: lighting (shadows/AO off in this demo).
-        const std::array lighting_reads{gb_normal, gb_albedo, gb_material, depth};
+        const std::array lighting_reads{gb_normal, gb_albedo, gb_material, depth, shadow_atlas};
         const render::Attachment scene_att{.texture = scene_color,
                                            .clear = {.color = {{0, 0, 0, 0}}}};
         fg.add_graphics_pass("lighting", lighting_reads, {&scene_att, 1}, std::nullopt,
@@ -1355,8 +1462,9 @@ int main() {
         scene_tex_index = reg_tex(fg.texture_view(scene_color));
         lighting_push.depth_idx = reg_tex(fg.texture_view(depth));
         lighting_push.ao_idx = invalid_index; // AO off
-        lighting_push.shadow_idx = invalid_index; // CSM off in this demo
-        lighting_push.light_buf = invalid_index;
+        lighting_push.shadow_idx = reg_tex(fg.texture_view(shadow_atlas));
+        lighting_push.light_buf = reg_buf(light_buf->handle(), VK_WHOLE_SIZE);
+        light_buf_idx = lighting_push.light_buf;
         lighting_push.cluster_buf = invalid_index;
         hud_quad_buf_idx = reg_buf(hud_quad_buf->handle(), VK_WHOLE_SIZE);
         if (hud_enabled) hud_atlas_idx = reg_tex(atlas_tex->view());

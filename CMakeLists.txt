@@ -9,6 +9,34 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(VGE_BUILD_TESTS "Build vulcanGE test suite" ON)
 option(VGE_BUILD_APP   "Build vulcanGE sandbox application" ON)
 set(VGE_SANITIZER "" CACHE STRING "Sanitizer preset: address | undefined | thread")
+option(VGE_ENABLE_CPPCHECK "Enable the correctness-only cppcheck target" ON)
+
+# ---- Static analysis: first-party correctness checks (not style checks) ----
+if(VGE_ENABLE_CPPCHECK)
+    find_program(VGE_CPPCHECK_EXECUTABLE NAMES cppcheck REQUIRED)
+    # compile_commands.json supplies the real GCC C++23 flags. Do not override
+    # --std: cppcheck 2.19 does not advertise a c++23 --std value itself.
+    set(_vge_cppcheck_args
+        --project=${CMAKE_BINARY_DIR}/compile_commands.json
+        --cppcheck-build-dir=${CMAKE_BINARY_DIR}/cppcheck
+        --enable=warning,performance,portability
+        --suppress=*:*_deps/*
+        --inline-suppr
+        --error-exitcode=1
+        --template=gcc
+        --quiet)
+    add_custom_target(vge_cppcheck
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/cppcheck
+        COMMAND ${VGE_CPPCHECK_EXECUTABLE} ${_vge_cppcheck_args}
+                --file-filter=${CMAKE_SOURCE_DIR}/engine/*
+        COMMAND ${VGE_CPPCHECK_EXECUTABLE} ${_vge_cppcheck_args}
+                --file-filter=${CMAKE_SOURCE_DIR}/app/*
+        COMMAND ${VGE_CPPCHECK_EXECUTABLE} ${_vge_cppcheck_args}
+                --file-filter=${CMAKE_SOURCE_DIR}/tests/*
+        COMMENT "Running correctness-only cppcheck on first-party C++ sources"
+        USES_TERMINAL
+        VERBATIM)
+endif()
 
 # ---- Warning policy: zero warnings tolerated (Plan §19) ----
 add_library(vge_warnings INTERFACE)

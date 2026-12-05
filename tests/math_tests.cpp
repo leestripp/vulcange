@@ -34,6 +34,24 @@ TEST_CASE("Vector4: layout and alignment invariants") {
     CHECK(true); // compile-time invariants held
 }
 
+TEST_CASE("Vector4: indexed access selects the correct members") {
+    constexpr Vector4 constant{1.0F, 2.0F, 3.0F, 4.0F};
+    static_assert(constant[0] == 1.0F);
+    static_assert(constant[1] == 2.0F);
+    static_assert(constant[2] == 3.0F);
+    static_assert(constant[3] == 4.0F);
+
+    Vector4 value{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        value[i] = constant[i];
+    }
+    CHECK(value.approx_equal(constant));
+    CHECK(&value[0] == &value.x);
+    CHECK(&value[1] == &value.y);
+    CHECK(&value[2] == &value.z);
+    CHECK(&value[3] == &value.w);
+}
+
 TEST_CASE("Vector4: dot / cross / normalize") {
     const Vector4 a{1, 2, 3, 0};
     const Vector4 b{4, -5, 6, 0};

@@ -610,7 +610,59 @@ Where $v$ is the vertex position, $w_i$ is the bone weight, and $\mathbf{M}_i$ i
 - **Root Motion:** Root-bone deltas extracted per clip can drive the physics capsule (KCC) directly for grounded, deterministic locomotion.
 - **Animation Events/Notifies:** Time-marked triggers (footsteps, hit frames) dispatched through the Event Bus to audio, physics, and gameplay.
 - **Clip Compression:** 48-bit quaternion quantization + linear key reduction baked at cook time; clips stream per-LOD through the VFS.
-- **Blend Spaces & Retargeting:** 1D/2D locomotion blend spaces; skeleton retargeting via bind-pose remap tables authored in Blender.
+- **Blend Spaces & Retargeting:** 1D/2D locomotion blend spaces; skeleton retargeting via bind-pose remap tables authored in Blender. Blend-space playback and transitions are specified in §10.4.
+
+### 10.4 Animation Blending, State Machines & Action Layers
+
+The initial implementation samples and interpolates keyframes **within one
+selected clip**, then evaluates hierarchical local transforms and Linear Blend
+Skinning matrices. It does not yet blend independent clips or manage character
+states. The following runtime is required for production characters:
+
+- **Local-Pose Blending:** Blend translation/rotation/scale in bone-local space
+  before hierarchy composition and inverse-bind multiplication. Interpolate
+  translations and scales linearly, use shortest-path normalized quaternion
+  interpolation, and normalize all source weights. Never blend final skinning
+  matrices as a substitute for pose blending.
+- **Timed Crossfades:** Support configurable ease-in/ease-out crossfades between
+  arbitrary clips, including walk -> run, idle -> walk, sit -> stand, and action
+  recovery. Interrupting a transition must blend from the currently displayed
+  pose rather than snapping to the outgoing clip's original time or pose.
+- **Deterministic State Machines:** Data-driven states and transitions for idle,
+  locomotion, sitting/standing, jumping, hit reactions, death, and other gameplay
+  actions. Transition rules need priorities, interruption/cancellation policy,
+  exit-time conditions, and explicit one-shot versus looping behavior. State
+  evaluation runs on the fixed simulation clock; rendering may interpolate the
+  resulting pose.
+- **Locomotion Blend Spaces:** Speed/direction-driven 1D/2D blends across idle,
+  walk, run, and strafe clips, with clip synchronization options for matching
+  foot phase. Blend-space parameter changes must remain smooth when driven by
+  the physics capsule or player input.
+- **Layered & Masked Actions:** Bone masks and per-layer weights allow an
+  upper-body hit reaction, reload, or carried-object pose to play while the lower
+  body continues locomotion. Additive animation support covers aiming, leaning,
+  recoil, and damage reactions without replacing the base pose.
+- **Root Motion & Events:** Crossfades and state changes must preserve coherent
+  root-motion deltas for the physics capsule. Animation notifies (footsteps,
+  sit/stand completion, hit/death transitions) are emitted exactly once through
+  the Event Bus, including when clips loop or transitions interrupt playback.
+- **Multi-Clip Assets:** Extend the glTF import boundary beyond selecting one
+  animation index: import named clips and their metadata, validate track/skeleton
+  compatibility, and let the runtime select clips by stable asset-defined IDs.
+  Retargeted clips must obey the same blending rules as native clips.
+- **Runtime Scale & Profiling:** Blend active sources only, cache immutable clip
+  data, use allocation-free per-frame pose evaluation where practical, and expose
+  per-character state/blend timing through the profiler. Time dilation and pause
+  must affect animation and root motion consistently with gameplay.
+
+**Verification:** Add headless tests for weight normalization, shortest-path
+rotation, transition interruption, missing-track/bind-pose behavior, blend-space
+parameters, masked/additive layers, one-shot completion, and exactly-once event
+delivery. Add multi-clip glTF fixtures and an end-to-end demo/test that visibly
+transitions idle -> walk -> run -> sit -> stand and triggers a hit reaction without
+snapping. Keep the existing GPU skinning readback test and add a blended-pose
+readback comparison. Run the animation suite under ASan/UBSan and multi-instance
+scheduling tests under TSan.
 
 ## 11. Physics Engine Integration & Selection Research
 
@@ -1001,8 +1053,11 @@ vulcanGE ships **no scripting language** — this is a deliberate, locked decisi
 #### Phase 4: Animation, Physics, Audio, 2D HUD, Blender Editor & Developer Tooling (Weeks 13–16)
 
 - Integrate Jolt Physics engine into `vulcanGE::async` task graph via `JoltJobSystemBridge`.
-- Build glTF 2.0 animated mesh importer using fastgltf.
+- Build glTF 2.0 animated mesh importer using fastgltf, including named multi-clip import.
 - Implement SIMD Pose Evaluation and GPU Compute Skinning.
+- Implement the §10.4 animation runtime: local-pose crossfades, locomotion blend
+  spaces, deterministic state machines, masked/additive action layers, root-motion
+  continuity, and animation events for locomotion and sit/stand/hit/death actions.
 - Implement MSDF Text Engine & Dynamic 2D Batch UI Render Pass for HUD and menus.
 - Integrate Spatial Audio (Miniaudio/PipeWire) with physics acoustic occlusion.
 - Integrate Tracy Profiler, VMA tracking, and ImGui debug overlay dashboard.
@@ -1027,6 +1082,7 @@ vulcanGE ships **no scripting language** — this is a deliberate, locked decisi
 | Terrain | Distance Quadtree / Dynamic RVT | Test LOD transitions seamlessly without visual popping |
 | Vegetation | GPU Indirect Dynamic Instancing | Render $1,000,000+$ grass/tree instances at $>60\,\text{FPS}$ |
 | Animation | Multi-threaded Skeletal Pipeline | Benchmarking 100+ instanced animated characters at $>60\,\text{FPS}$ |
+| Animation Blending | Crossfades, Blend Spaces, State Machines & Action Layers | Idle/walk/run/sit/stand/hit/death transitions blend without snapping; masks, root motion, and notifies remain deterministic |
 | Physics | Multi-threaded Rigid Body & KCC | Validate sweep-and-slide collision accuracy under heavy load in Jolt Physics |
 | 2D HUD / Text | MSDF Text & Dynamic 2D Batcher | Validate crisp text rendering across resolution changes with hardware scissor clipping |
 | Asset VFS | io_uring Async Loading | Verify non-blocking asset streaming directly from NVMe to GPU staging buffers |

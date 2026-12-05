@@ -74,7 +74,7 @@ public:
     [[nodiscard]] std::expected<Cvar*, Error> register_bool(std::string name, bool def,
                                                             std::string desc,
                                                             CvarFlag flags = CvarFlag::none);
-    [[nodiscard]] std::expected<Cvar*, Error> register_string(std::string name, std::string def,
+    [[nodiscard]] std::expected<Cvar*, Error> register_string(std::string name, const std::string& def,
                                                               std::string desc,
                                                               CvarFlag flags = CvarFlag::none);
 

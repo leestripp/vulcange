@@ -111,7 +111,7 @@ std::expected<Cvar*, Error> CvarRegistry::register_bool(std::string name, bool d
     return cvars_.back().get();
 }
 
-std::expected<Cvar*, Error> CvarRegistry::register_string(std::string name, std::string def,
+std::expected<Cvar*, Error> CvarRegistry::register_string(std::string name, const std::string& def,
                                                           std::string desc, CvarFlag flags) {
     if (!valid_name(name)) return std::unexpected(Error{"invalid cvar name: " + name});
     if (find(name) != nullptr) return std::unexpected(Error{"duplicate cvar: " + name});

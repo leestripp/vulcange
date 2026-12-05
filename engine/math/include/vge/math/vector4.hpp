@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <type_traits>
+#include <utility>
 
 #if defined(__SSE__)
 #    include <immintrin.h>
@@ -30,14 +31,25 @@ struct alignas(16) Vector4 {
 
     [[nodiscard]] static constexpr Vector4 splat(float v) noexcept { return {v, v, v, v}; }
 
-    // Array access: 0=x, 1=y, 2=z, 3=w
+    // Array access: 0=x, 1=y, 2=z, 3=w. The caller must supply i < 4.
+    // Member selection avoids undefined pointer arithmetic between x/y/z/w.
     [[nodiscard]] constexpr float operator[](std::size_t i) const noexcept {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-        return (&x)[i]; // contiguous by standard layout
+        switch (i) {
+        case 0: return x;
+        case 1: return y;
+        case 2: return z;
+        case 3: return w;
+        default: std::unreachable();
+        }
     }
     [[nodiscard]] constexpr float& operator[](std::size_t i) noexcept {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-        return (&x)[i];
+        switch (i) {
+        case 0: return x;
+        case 1: return y;
+        case 2: return z;
+        case 3: return w;
+        default: std::unreachable();
+        }
     }
 
     [[nodiscard]] constexpr Vector4 operator+(const Vector4& o) const noexcept {
