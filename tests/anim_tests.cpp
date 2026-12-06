@@ -56,6 +56,30 @@ namespace {
     return clip;
 }
 
+[[nodiscard]] anim::AnimationClip make_static_flex_clip(bool flexed) {
+    anim::AnimationClip clip = make_flex_clip();
+    const math::Quaternion rotation =
+        flexed ? math::Quaternion::from_axis_angle({0, 0, 1, 0}, 1.5707963F)
+               : math::Quaternion::identity();
+    clip.tracks[1].rotations = {rotation, rotation};
+    clip.name = flexed ? "flexed" : "straight";
+    return clip;
+}
+
+void check_pose_close(const anim::LocalPose& actual, const anim::LocalPose& expected) {
+    REQUIRE(actual.translations.size() == expected.translations.size());
+    REQUIRE(actual.rotations.size() == expected.rotations.size());
+    REQUIRE(actual.scales.size() == expected.scales.size());
+    for (std::size_t i = 0; i < actual.rotations.size(); ++i) {
+        CHECK(actual.translations[i].approx_equal(expected.translations[i]));
+        CHECK(actual.rotations[i].x == doctest::Approx(expected.rotations[i].x));
+        CHECK(actual.rotations[i].y == doctest::Approx(expected.rotations[i].y));
+        CHECK(actual.rotations[i].z == doctest::Approx(expected.rotations[i].z));
+        CHECK(actual.rotations[i].w == doctest::Approx(expected.rotations[i].w));
+        CHECK(actual.scales[i].approx_equal(expected.scales[i]));
+    }
+}
+
 struct FrameUBO {
     math::Matrix4x4 view;
     math::Matrix4x4 proj;
@@ -160,6 +184,213 @@ TEST_CASE("Anim: clip evaluation loops over the duration") {
         CHECK(a[1].cols[c][0] == doctest::Approx(b[1].cols[c][0]).epsilon(1e-5));
         CHECK(a[1].cols[c][1] == doctest::Approx(b[1].cols[c][1]).epsilon(1e-5));
     }
+}
+
+TEST_CASE("Anim: local-pose blending interpolates before skinning composition") {
+    const anim::Skeleton skel = make_arm_skeleton();
+    const anim::AnimationClip clip = make_flex_clip();
+    anim::LocalPose straight;
+    anim::LocalPose flexed;
+    anim::LocalPose blended;
+    anim::sample_local_pose(skel, clip, 0.0F, straight);
+    anim::sample_local_pose(skel, clip, 0.9999F, flexed);
+    anim::blend_local_poses(straight, flexed, 0.5F, blended);
+
+    REQUIRE(blended.translations.size() == 2);
+    REQUIRE(blended.rotations.size() == 2);
+    REQUIRE(blended.scales.size() == 2);
+    const math::Quaternion& q = blended.rotations[1];
+    CHECK(std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) ==
+          doctest::Approx(1.0F).epsilon(1e-5));
+
+    std::array<math::Matrix4x4, 2> skin{};
+    anim::compose_skinning(skel, blended, skin);
+    const math::Vector4 tip = skin[1].transform_point({0, 2, 0, 1});
+    CHECK(tip.x == doctest::Approx(-0.7071).epsilon(1e-3));
+    CHECK(tip.y == doctest::Approx(1.7071).epsilon(1e-3));
+
+    // Translation and scale blend in local space alongside rotation.
+    flexed.translations[0] = {2, 0, 0, 0};
+    flexed.scales[0] = {3, 3, 3, 0};
+    anim::blend_local_poses(straight, flexed, 0.5F, blended);
+    CHECK(blended.translations[0].x == doctest::Approx(1.0F));
+    CHECK(blended.scales[0].x == doctest::Approx(2.0F));
+    CHECK(blended.scales[0].y == doctest::Approx(2.0F));
+    CHECK(blended.scales[0].z == doctest::Approx(2.0F));
+}
+
+TEST_CASE("Anim: local-pose blend clamps endpoints and supports in-place snapshots") {
+    const anim::Skeleton skel = make_arm_skeleton();
+    const anim::AnimationClip clip = make_flex_clip();
+    anim::LocalPose straight;
+    anim::LocalPose flexed;
+    anim::sample_local_pose(skel, clip, 0.0F, straight);
+    anim::sample_local_pose(skel, clip, 0.9999F, flexed);
+
+    anim::LocalPose endpoint;
+    anim::blend_local_poses(straight, flexed, -1.0F, endpoint);
+    std::array<math::Matrix4x4, 2> skin{};
+    anim::compose_skinning(skel, endpoint, skin);
+    const math::Vector4 straight_tip = skin[1].transform_point({0, 2, 0, 1});
+    CHECK(straight_tip.x == doctest::Approx(0.0F).epsilon(1e-3));
+    CHECK(straight_tip.y == doctest::Approx(2.0F).epsilon(1e-3));
+
+    anim::blend_local_poses(straight, flexed, 2.0F, endpoint);
+    anim::compose_skinning(skel, endpoint, skin);
+    const math::Vector4 flexed_tip = skin[1].transform_point({0, 2, 0, 1});
+    CHECK(flexed_tip.x == doctest::Approx(-1.0F).epsilon(1e-3));
+    CHECK(flexed_tip.y == doctest::Approx(1.0F).epsilon(1e-3));
+
+    anim::LocalPose expected;
+    anim::blend_local_poses(straight, flexed, 0.5F, expected);
+    anim::LocalPose snapshot = straight;
+    anim::blend_local_poses(snapshot, flexed, 0.5F, snapshot);
+    for (std::size_t i = 0; i < snapshot.rotations.size(); ++i) {
+        CHECK(snapshot.translations[i].approx_equal(expected.translations[i]));
+        CHECK(snapshot.rotations[i].x == doctest::Approx(expected.rotations[i].x));
+        CHECK(snapshot.rotations[i].y == doctest::Approx(expected.rotations[i].y));
+        CHECK(snapshot.rotations[i].z == doctest::Approx(expected.rotations[i].z));
+        CHECK(snapshot.rotations[i].w == doctest::Approx(expected.rotations[i].w));
+        CHECK(snapshot.scales[i].approx_equal(expected.scales[i]));
+    }
+}
+
+TEST_CASE("Anim: PoseCrossfade advances with delta time and easing") {
+    const anim::Skeleton skel = make_arm_skeleton();
+    const anim::AnimationClip clip = make_flex_clip();
+    anim::LocalPose straight;
+    anim::LocalPose flexed;
+    anim::sample_local_pose(skel, clip, 0.0F, straight);
+    anim::sample_local_pose(skel, clip, 0.9999F, flexed);
+
+    anim::PoseCrossfade transition;
+    CHECK(!transition.active());
+    transition.start(straight, 1.0F);
+    CHECK(transition.active());
+    CHECK(transition.progress() == doctest::Approx(0.0F));
+
+    anim::LocalPose displayed;
+    anim::LocalPose expected;
+    transition.advance(flexed, 0.25F, displayed);
+    CHECK(transition.progress() == doctest::Approx(0.25F));
+    CHECK(transition.weight() == doctest::Approx(0.25F));
+    anim::blend_local_poses(straight, flexed, 0.25F, expected);
+    check_pose_close(displayed, expected);
+
+    transition.advance(flexed, 0.75F, displayed);
+    CHECK(!transition.active());
+    CHECK(transition.progress() == doctest::Approx(1.0F));
+    check_pose_close(displayed, flexed);
+
+    transition.start(straight, 1.0F, anim::CrossfadeCurve::smooth_step);
+    transition.advance(flexed, 0.25F, displayed);
+    CHECK(transition.weight() == doctest::Approx(0.15625F));
+    anim::blend_local_poses(straight, flexed, 0.15625F, expected);
+    check_pose_close(displayed, expected);
+}
+
+TEST_CASE("Anim: PoseCrossfade interrupts from the displayed pose without snapping") {
+    const anim::Skeleton skel = make_arm_skeleton();
+    const anim::AnimationClip clip = make_flex_clip();
+    anim::LocalPose straight;
+    anim::LocalPose flexed;
+    anim::sample_local_pose(skel, clip, 0.0F, straight);
+    anim::sample_local_pose(skel, clip, 0.9999F, flexed);
+
+    anim::PoseCrossfade transition;
+    anim::LocalPose displayed;
+    transition.start(straight, 1.0F);
+    transition.advance(flexed, 0.3F, displayed);
+
+    transition.start(displayed, 0.5F);
+    anim::LocalPose interrupted;
+    transition.advance(flexed, 0.0F, interrupted);
+    check_pose_close(interrupted, displayed); // no first-frame snap
+
+    anim::LocalPose expected;
+    anim::blend_local_poses(displayed, flexed, 0.5F, expected);
+    transition.advance(flexed, 0.25F, interrupted);
+    check_pose_close(interrupted, expected);
+
+    transition.start(straight, 0.0F);
+    transition.advance(flexed, 0.0F, interrupted);
+    CHECK(!transition.active());
+    check_pose_close(interrupted, flexed);
+
+    transition.start(straight, 1.0F);
+    transition.advance(flexed, -1.0F, interrupted);
+    CHECK(transition.progress() == doctest::Approx(0.0F));
+    check_pose_close(interrupted, straight);
+    transition.cancel();
+    transition.advance(flexed, 0.0F, interrupted);
+    check_pose_close(interrupted, flexed);
+}
+
+TEST_CASE("Anim: AnimationPlayer loops and clamps one-shot clips") {
+    const anim::Skeleton skel = make_arm_skeleton();
+    const anim::AnimationClip clip = make_flex_clip();
+    anim::LocalPose expected;
+    anim::AnimationPlayer player;
+
+    player.play(clip);
+    CHECK(player.current_clip() == &clip);
+    CHECK(player.mode() == anim::PlaybackMode::loop);
+    anim::sample_local_pose(skel, clip, 0.0F, expected);
+    check_pose_close(player.update(skel, 0.0F), expected);
+    player.update(skel, 0.5F);
+    anim::sample_local_pose(skel, clip, 0.5F, expected);
+    check_pose_close(player.pose(), expected);
+    player.update(skel, 0.75F); // t=1.25 wraps to 0.25
+    anim::sample_local_pose(skel, clip, 0.25F, expected);
+    check_pose_close(player.pose(), expected);
+    CHECK(!player.finished());
+
+    player.play(clip, anim::PlaybackMode::once, 0.75F);
+    player.update(skel, 0.0F);
+    CHECK(!player.finished());
+    player.update(skel, 0.25F); // exact duration must select the final key, not wrap
+    CHECK(player.finished());
+    CHECK(player.time() == doctest::Approx(clip.duration));
+    anim::sample_local_pose(skel, clip, clip.duration, expected, anim::ClipTimeMode::clamp);
+    check_pose_close(player.pose(), expected);
+    player.update(skel, 1.0F);
+    CHECK(player.time() == doctest::Approx(clip.duration));
+    check_pose_close(player.pose(), expected);
+}
+
+TEST_CASE("Anim: AnimationPlayer crossfades clips and interrupts without snapping") {
+    const anim::Skeleton skel = make_arm_skeleton();
+    const anim::AnimationClip straight = make_static_flex_clip(false);
+    const anim::AnimationClip flexed = make_static_flex_clip(true);
+    anim::LocalPose straight_pose;
+    anim::LocalPose flexed_pose;
+    anim::sample_local_pose(skel, straight, 0.0F, straight_pose);
+    anim::sample_local_pose(skel, flexed, 0.0F, flexed_pose);
+
+    anim::AnimationPlayer player;
+    player.play(straight);
+    player.update(skel, 0.0F);
+    player.transition_to(flexed, 1.0F, anim::PlaybackMode::once,
+                         anim::CrossfadeCurve::linear);
+    CHECK(player.transitioning());
+    CHECK(player.current_clip() == &flexed);
+
+    anim::LocalPose expected;
+    anim::blend_local_poses(straight_pose, flexed_pose, 0.25F, expected);
+    check_pose_close(player.update(skel, 0.25F), expected);
+    const anim::LocalPose displayed_before_interrupt = player.pose();
+
+    player.transition_to(straight, 0.5F, anim::PlaybackMode::once,
+                         anim::CrossfadeCurve::linear);
+    check_pose_close(player.update(skel, 0.0F), displayed_before_interrupt);
+    anim::blend_local_poses(displayed_before_interrupt, straight_pose, 0.5F, expected);
+    check_pose_close(player.update(skel, 0.25F), expected);
+    player.update(skel, 0.25F);
+    CHECK(!player.transitioning());
+    CHECK(!player.finished()); // fade is done; the one-second target clip is not
+    player.update(skel, 0.5F);
+    CHECK(player.finished());
+    check_pose_close(player.pose(), straight_pose);
 }
 
 TEST_CASE("Anim: GPU-skinned arm bends to the animated pose" *

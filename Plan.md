@@ -614,10 +614,17 @@ Where $v$ is the vertex position, $w_i$ is the bone weight, and $\mathbf{M}_i$ i
 
 ### 10.4 Animation Blending, State Machines & Action Layers
 
-The initial implementation samples and interpolates keyframes **within one
-selected clip**, then evaluates hierarchical local transforms and Linear Blend
-Skinning matrices. It does not yet blend independent clips or manage character
-states. The following runtime is required for production characters:
+The initial implementation sampled and interpolated keyframes **within one
+selected clip**. The first §10.4 foundation now provides reusable `LocalPose`
+sampling, normalized two-pose TRS blending before hierarchy composition, and
+in-place pose snapshots. `PoseCrossfade` now advances linear/smooth-step timed
+transitions and can restart from the displayed pose without snapping. The glTF
+boundary imports every named clip, generates deterministic IDs for unnamed
+clips, and safely merges unequal translation/rotation timelines. `AnimationPlayer`
+provides looping/one-shot playback, exact final-key clamping, and clip-aware
+crossfades. The sandbox exercises these primitives with scripted and manual Fox,
+Mage, and Robot transitions; those scripts are not a general state machine.
+The following runtime is required for production characters:
 
 - **Local-Pose Blending:** Blend translation/rotation/scale in bone-local space
   before hierarchy composition and inverse-bind multiplication. Interpolate

@@ -31,8 +31,10 @@ the aspirational architecture document.
   readbacks are the verification system.
 - Rendering research pipelines live largely in `tests/`; there is not yet one
   production `Renderer` class integrating every tested feature.
-- Animation currently samples one clip. Cross-clip blending and action states
-  are roadmap requirements in Plan §10.4, not existing behavior.
+- Animation imports all named glTF clips and provides `LocalPose` blending,
+  timed `PoseCrossfade`, and clip-aware `AnimationPlayer`. The sandbox uses
+  scripted transitions, not a finished animation graph; deterministic action
+  states, blend spaces, layers, and root-motion/events remain Plan §10.4 work.
 
 ## 2. Required toolchain and verification
 
@@ -216,11 +218,16 @@ existing boundary intentionally exposes them (Vulkan is exposed by `vge::gpu`).
 - Keep fastgltf and Jolt types behind their implementation/pimpl boundaries.
   Sample asset paths are compile definitions, not assumptions about the process
   working directory.
-- `evaluate_pose()` currently allocates and evaluates one clip into final
-  skinning matrices. Do not claim that Linear Blend Skinning means animation
-  blending. Implement Plan §10.4 at the local-pose layer, before hierarchy and
-  inverse-bind composition, with multi-clip import, deterministic transitions,
-  normalized weights, shortest-path rotations, and regression tests.
+- `evaluate_pose()` is the single-clip compatibility wrapper. New blending code
+  should reuse `LocalPose` objects through `sample_local_pose()`,
+  `blend_local_poses()`, and `compose_skinning()`. Blend before hierarchy and
+  inverse-bind composition; preserve normalized rotations, clamped weights, and
+  alias-safe pose snapshots. `PoseCrossfade` owns fixed-dt timing/easing and
+  interruption continuity. `SkinnedScene` retains all named clips and selects
+  by stable IDs; independent channel timelines are merged/resampled on import.
+  `AnimationPlayer` owns loop/once playback and clip-aware transitions. Keep
+  clip/skeleton storage alive while players hold pointers, and do not describe
+  the sandbox scripts as a deterministic general-purpose state machine.
 
 ## 7. Testing and debugging rules
 

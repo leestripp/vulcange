@@ -25,7 +25,7 @@ It is not yet a complete game engine or editor.
 | Platform | GLFW 3.4 window/input integration, action contexts and rebinding, and deterministic input recording/replay. |
 | Vulkan | Instance/device/swapchain wrappers, VMA allocation, buffers/images, commands, synchronization, pipelines, frame graph, bindless tables, and pass timestamps. |
 | Rendering | Meshlet/LOD, Hi-Z, CSM, VSM, and terrain infrastructure. Executable integration tests cover deferred lighting, GTAO, decals, particles, EASU upsampling, sky, fog, clouds, vegetation, and weather. |
-| Animation | glTF skinned-mesh import, single-clip keyframe sampling, hierarchical pose evaluation, and GPU Linear Blend Skinning (LBS). |
+| Animation | Named multi-clip glTF import/selection, reusable local-pose sampling/blending, timed `PoseCrossfade` transitions, hierarchical composition, and GPU Linear Blend Skinning (LBS). |
 | Physics | Jolt rigid bodies integrated with the task system, fixed stepping, interpolation, impulses, and engine-side handle validation. |
 | UI & audio | MSDF font atlas/layout and 2D batches; miniaudio clips, buses, ducking, spatial voices, and occlusion filtering with a headless path. |
 | Extensibility | Versioned C ABI for native C++23 plugins, hot reload with state preservation/rollback, typed cvars, config persistence, and a developer console. |
@@ -38,12 +38,26 @@ DQS/IK, and other items in `Plan.md` remain roadmap work.
 
 ### Animation blending status
 
-The current evaluator interpolates keyframes **within one selected animation
-clip**. Each imported `SkinnedScene` holds one `AnimationClip`, and the sandbox
-samples that clip every frame. There is not yet a walk/run crossfade, locomotion
-blend space, animation state machine, or masked/additive hit-reaction layer.
+The runtime blends independent `LocalPose` objects with clamped weights and
+shortest-path normalized rotations before hierarchy/inverse-bind composition.
+`PoseCrossfade` provides fixed-dt linear/smooth-step transitions and interruption
+from the displayed pose. `AnimationPlayer` adds named clip selection, looping
+and one-shot playback, exact final-key clamping, and interruptible crossfades.
 
-The required multi-clip runtime—including idle/walk/run, sit/stand, hit/death
+Each `SkinnedScene` retains every imported `AnimationClip`. Source names are
+stable runtime IDs (unnamed clips become `animation_N`), duplicate names are
+rejected, and `select_clip()` switches the active clip without discarding the
+others. Independent translation/rotation source timelines are merged and
+resampled safely, including KayKit's unequal key counts.
+
+The sandbox now runs scripted and manual animation transitions for the Fox,
+KayKit Mage (76 clips), and Quaternius Robot (14 clips). These scripts are not a
+general deterministic state machine. Locomotion blend spaces, masked/additive
+layers, retargeting, root-motion/events, and a blended-pose GPU golden test
+remain roadmap work. Character materials are still solid demo colors rather
+than imported glTF textures/material factors.
+
+The remaining multi-clip runtime—including idle/walk/run, sit/stand, hit/death
 states, timed transitions, root-motion continuity, and tests—is specified in
 [`Plan.md` §10.4](Plan.md#104-animation-blending-state-machines--action-layers).
 
@@ -104,7 +118,10 @@ fixed first.
 ```
 
 The bundled glTF sample models are loaded from `app/assets/`; shaders are read
-from the active build directory. Close the window or press **Esc** to quit.
+from the active build directory. New KayKit/Quaternius asset licenses and source
+revisions are recorded beside the GLBs. Animation starts in automatic sequences;
+a manual animation key switches that character to manual control. Close the
+window or press **Esc** to quit.
 Failure to create a window, Vulkan device, or mesh-shader pipeline is reported
 on the terminal.
 
@@ -116,6 +133,12 @@ on the terminal.
 | `` ` `` (backquote/grave) | Toggle the developer console. |
 | **B** | Drop eight additional physics balls. |
 | **Space** | Apply a radial impulse to the physics balls and play a sound. |
+| **Tab** | Cycle the selected animation character: Fox, Mage, Robot. |
+| **A** | Toggle the selected character's automatic animation sequence. |
+| **1 / 2 / 3** | Idle or look around / walk / run with a crossfade. |
+| **4** | Mage or Robot sit/stand; Fox uses `Survey` (no Fox sit clip is bundled). |
+| **5** | Mage cheer, Robot dance, or Fox survey. |
+| **6** | Mage hit reaction, Robot wave, or Fox survey. |
 
 Inside the console, **Enter** executes, **Tab** completes, and **Backspace**
 edits. Useful commands include:

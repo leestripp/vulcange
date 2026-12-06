@@ -75,6 +75,7 @@ add_executable(vge_tests
     physics_tests.cpp
     anim_tests.cpp
     gltf_tests.cpp
+    demo_asset_tests.cpp
     ui_tests.cpp
     audio_tests.cpp
     plugin_tests.cpp
@@ -114,7 +115,7 @@ add_custom_command(
     VERBATIM)
 add_custom_target(vge_test_assets DEPENDS "${VGE_ASSET_DIR}/arm.glb")
 add_dependencies(vge_tests vge_test_assets)
-target_compile_definitions(vge_tests PRIVATE VGE_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders" VGE_ASSET_DIR="${VGE_ASSET_DIR}")
+target_compile_definitions(vge_tests PRIVATE VGE_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders" VGE_ASSET_DIR="${VGE_ASSET_DIR}" VGE_DEMO_ASSET_DIR="${CMAKE_SOURCE_DIR}/app/assets")
 
 include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)
 

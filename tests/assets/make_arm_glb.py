@@ -2,7 +2,8 @@
 """Generates arm.glb: a minimal skinned + animated glTF 2.0 binary for the
 vulcanGE importer test. The asset is the same 2-bone arm as anim_tests.cpp
 builds procedurally (9 rings x 8 verts cylinder, elbow at y=1, 90-degree
-flex clip) so the imported data can be asserted against known values.
+flex clip, a half-duration flex_fast clip, and an unnamed static clip) so
+multi-clip import and selection can be asserted against known values.
 Y-up, meters (engine convention, Plan §13.6)."""
 import json
 import math
@@ -40,6 +41,8 @@ def build_glb(path: str) -> None:
     anim_times = [0.0, 1.0]
     anim_quats = [0.0, 0.0, 0.0, 1.0,  # identity
                   0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)]  # 90 deg about z
+    fast_times = [0.0, 0.5]
+    static_quats = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 
     blobs = [
         struct.pack(f"{len(positions)}f", *positions),
@@ -51,6 +54,8 @@ def build_glb(path: str) -> None:
         struct.pack(f"{len(ibms)}f", *ibms),
         struct.pack(f"{len(anim_times)}f", *anim_times),
         struct.pack(f"{len(anim_quats)}f", *anim_quats),
+        struct.pack(f"{len(fast_times)}f", *fast_times),
+        struct.pack(f"{len(static_quats)}f", *static_quats),
     ]
 
     bin_blob = b""
@@ -76,6 +81,9 @@ def build_glb(path: str) -> None:
         {"bufferView": 7, "componentType": 5126, "count": 2, "type": "SCALAR",
          "min": [0.0], "max": [1.0]},
         {"bufferView": 8, "componentType": 5126, "count": 2, "type": "VEC4"},
+        {"bufferView": 9, "componentType": 5126, "count": 2, "type": "SCALAR",
+         "min": [0.0], "max": [0.5]},
+        {"bufferView": 10, "componentType": 5126, "count": 2, "type": "VEC4"},
     ]
 
     doc = {
@@ -92,11 +100,16 @@ def build_glb(path: str) -> None:
             "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
             "JOINTS_0": 3, "WEIGHTS_0": 4}, "indices": 5, "mode": 4}]}],
         "skins": [{"joints": [0, 1], "inverseBindMatrices": 6, "skeleton": 0}],
-        "animations": [{"name": "flex",
-                        "channels": [{"sampler": 0,
-                                      "target": {"node": 1, "path": "rotation"}}],
-                        "samplers": [{"input": 7, "output": 8,
-                                      "interpolation": "LINEAR"}]}],
+        "animations": [
+            {"name": "flex",
+             "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}],
+             "samplers": [{"input": 7, "output": 8, "interpolation": "LINEAR"}]},
+            {"name": "flex_fast",
+             "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}],
+             "samplers": [{"input": 9, "output": 8, "interpolation": "LINEAR"}]},
+            {"channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}],
+             "samplers": [{"input": 7, "output": 10, "interpolation": "LINEAR"}]},
+        ],
         "buffers": [{"byteLength": len(bin_blob)}],
         "bufferViews": buffer_views,
         "accessors": accessors,

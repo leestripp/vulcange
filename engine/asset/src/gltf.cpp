@@ -19,6 +19,32 @@ void read_accessor(const fastgltf::Asset& asset, std::size_t index, std::vector<
     fastgltf::copyFromAccessor<T>(asset, accessor, out.data());
 }
 
+// Resamples one source channel onto a bone's merged timeline. glTF permits
+// translation and rotation samplers to have different key counts/times.
+template <typename T, typename Blend>
+void resample_keys(const std::vector<float>& source_times, const std::vector<T>& source_values,
+                   const std::vector<float>& target_times, std::vector<T>& out,
+                   Blend blend) {
+    out.resize(target_times.size());
+    for (std::size_t i = 0; i < target_times.size(); ++i) {
+        const float t = target_times[i];
+        const auto it = std::lower_bound(source_times.begin(), source_times.end(), t);
+        const std::size_t next = static_cast<std::size_t>(it - source_times.begin());
+        if (next == 0) {
+            out[i] = source_values.front();
+            continue;
+        }
+        if (next >= source_times.size()) {
+            out[i] = source_values.back();
+            continue;
+        }
+        const std::size_t prev = next - 1;
+        const float span = source_times[next] - source_times[prev];
+        const float alpha = span > 1e-6F ? (t - source_times[prev]) / span : 0.0F;
+        out[i] = blend(source_values[prev], source_values[next], alpha);
+    }
+}
+
 [[nodiscard]] math::Matrix4x4 to_matrix(const fastgltf::math::fmat4x4& m) noexcept {
     math::Matrix4x4 out;
     // Element-wise copy (Vector4 is non-trivial; both layouts column-major).
@@ -198,6 +224,27 @@ void compute_normals(SkinnedMesh& mesh) {
 }
 
 } // namespace
+
+const anim::AnimationClip* SkinnedScene::active_clip() const noexcept {
+    return clip_index < clips.size() ? &clips[clip_index] : nullptr;
+}
+
+const anim::AnimationClip* SkinnedScene::find_clip(std::string_view name) const noexcept {
+    for (const anim::AnimationClip& clip : clips) {
+        if (clip.name == name) return &clip;
+    }
+    return nullptr;
+}
+
+bool SkinnedScene::select_clip(std::string_view name) noexcept {
+    for (std::size_t i = 0; i < clips.size(); ++i) {
+        if (clips[i].name == name) {
+            clip_index = i;
+            return true;
+        }
+    }
+    return false;
+}
 
 std::expected<SkinnedScene, std::string>
 load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index) {
@@ -424,59 +471,106 @@ load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index
         }
     }
 
-    // ---- Animation: selected animation -> per-bone tracks ----
+    // ---- Animation: every named animation -> per-bone tracks ----
     if (!asset.animations.empty()) {
         if (animation_index >= asset.animations.size()) {
             return std::unexpected("gltf: animation index out of range in " + path.string());
         }
-        const fastgltf::Animation& anim = asset.animations[animation_index];
-        scene.clip.tracks.resize(bone_count);
-        for (std::size_t b = 0; b < bone_count; ++b) {
-            // Rest pose as the default key content.
-            scene.clip.tracks[b].times = {0.0F};
-            scene.clip.tracks[b].translations = {rest_translation[b]};
-            scene.clip.tracks[b].rotations = {rest_rotation[b]};
+        scene.clips.reserve(asset.animations.size());
+        for (std::size_t animation = 0; animation < asset.animations.size(); ++animation) {
+            const fastgltf::Animation& source = asset.animations[animation];
+            const std::string name = source.name.empty()
+                                         ? "animation_" + std::to_string(animation)
+                                         : std::string(source.name);
+            if (scene.find_clip(name) != nullptr) {
+                return std::unexpected("gltf: duplicate animation name '" + name + "' in " +
+                                       path.string());
+            }
+            anim::AnimationClip& clip = scene.clips.emplace_back();
+            clip.name = name;
+            clip.tracks.resize(bone_count);
+
+            // Keep independent source timelines until all channels are read.
+            // A single BoneTrack timeline is the union, with each channel
+            // resampled onto it below (e.g. KayKit: 33 rotations, 2 translations).
+            std::vector<std::vector<float>> translation_times(bone_count);
+            std::vector<std::vector<float>> rotation_times(bone_count);
+            std::vector<std::vector<math::Vector4>> translation_values(bone_count);
+            std::vector<std::vector<math::Quaternion>> rotation_values(bone_count);
+            for (std::size_t b = 0; b < bone_count; ++b) {
+                translation_times[b] = {0.0F};
+                rotation_times[b] = {0.0F};
+                translation_values[b] = {rest_translation[b]};
+                rotation_values[b] = {rest_rotation[b]};
+            }
+            for (const fastgltf::AnimationChannel& channel : source.channels) {
+                if (!channel.nodeIndex.has_value()) {
+                    continue;
+                }
+                const std::size_t node = *channel.nodeIndex;
+                const std::int32_t bone_old = bone_of_node(node);
+                if (bone_old < 0) {
+                    continue;
+                }
+                const std::size_t bone = remap[static_cast<std::size_t>(bone_old)];
+                const fastgltf::AnimationSampler& sampler = source.samplers[channel.samplerIndex];
+                std::vector<float> times;
+                read_accessor(asset, sampler.inputAccessor, times);
+                if (times.empty()) {
+                    continue;
+                }
+                for (const float t : times) {
+                    clip.duration = std::max(clip.duration, t);
+                }
+                if (channel.path == fastgltf::AnimationPath::Rotation) {
+                    std::vector<fastgltf::math::f32vec4> quats;
+                    read_accessor(asset, sampler.outputAccessor, quats);
+                    if (times.size() != quats.size()) {
+                        return std::unexpected("gltf: rotation key count mismatch in clip '" +
+                                               name + "'");
+                    }
+                    rotation_times[bone] = std::move(times);
+                    rotation_values[bone].clear();
+                    rotation_values[bone].reserve(quats.size());
+                    for (const auto& q : quats) {
+                        rotation_values[bone].emplace_back(q[0], q[1], q[2], q[3]);
+                    }
+                } else if (channel.path == fastgltf::AnimationPath::Translation) {
+                    std::vector<fastgltf::math::f32vec3> tsl;
+                    read_accessor(asset, sampler.outputAccessor, tsl);
+                    if (times.size() != tsl.size()) {
+                        return std::unexpected("gltf: translation key count mismatch in clip '" +
+                                               name + "'");
+                    }
+                    translation_times[bone] = std::move(times);
+                    translation_values[bone].clear();
+                    translation_values[bone].reserve(tsl.size());
+                    for (const auto& v : tsl) {
+                        translation_values[bone].emplace_back(v[0], v[1], v[2], 0.0F);
+                    }
+                }
+                // Scale channels: §10.3 roadmap; ignored.
+            }
+
+            for (std::size_t b = 0; b < bone_count; ++b) {
+                anim::BoneTrack& track = clip.tracks[b];
+                track.times = translation_times[b];
+                track.times.insert(track.times.end(), rotation_times[b].begin(),
+                                   rotation_times[b].end());
+                std::ranges::sort(track.times);
+                const auto unique_end = std::ranges::unique(track.times);
+                track.times.erase(unique_end.begin(), unique_end.end());
+                resample_keys(translation_times[b], translation_values[b], track.times,
+                              track.translations,
+                              [](const math::Vector4& a, const math::Vector4& b_value, float t) {
+                                  return a + (b_value - a) * t;
+                              });
+                resample_keys(rotation_times[b], rotation_values[b], track.times, track.rotations,
+                              [](const math::Quaternion& a, const math::Quaternion& b_value,
+                                 float t) { return a.nlerp(b_value, t); });
+            }
         }
-        for (const fastgltf::AnimationChannel& channel : anim.channels) {
-            if (!channel.nodeIndex.has_value()) {
-                continue;
-            }
-            const std::size_t node = *channel.nodeIndex;
-            const std::int32_t bone_old = bone_of_node(node);
-            if (bone_old < 0) {
-                continue;
-            }
-            const std::size_t bone = remap[static_cast<std::size_t>(bone_old)];
-            const fastgltf::AnimationSampler& sampler = anim.samplers[channel.samplerIndex];
-            std::vector<float> times;
-            read_accessor(asset, sampler.inputAccessor, times);
-            anim::BoneTrack& track = scene.clip.tracks[bone];
-            if (channel.path == fastgltf::AnimationPath::Rotation) {
-                std::vector<fastgltf::math::f32vec4> quats;
-                read_accessor(asset, sampler.outputAccessor, quats);
-                track.times = times;
-                track.rotations.clear();
-                for (const auto& q : quats) {
-                    track.rotations.emplace_back(q[0], q[1], q[2], q[3]);
-                }
-                // Translation holds the rest pose over the rotation keys.
-                if (track.translations.size() < 2) {
-                    track.translations.assign(times.size(), rest_translation[bone]);
-                }
-            } else if (channel.path == fastgltf::AnimationPath::Translation) {
-                std::vector<fastgltf::math::f32vec3> tsl;
-                read_accessor(asset, sampler.outputAccessor, tsl);
-                track.times = times;
-                track.translations.clear();
-                for (const auto& v : tsl) {
-                    track.translations.emplace_back(v[0], v[1], v[2], 0.0F);
-                }
-            }
-            // Scale channels: §10.3 roadmap; ignored.
-            for (const float t : times) {
-                scene.clip.duration = std::max(scene.clip.duration, t);
-            }
-        }
+        scene.clip_index = animation_index;
     }
 
     return scene;

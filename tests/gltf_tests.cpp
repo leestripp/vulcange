@@ -55,22 +55,63 @@ TEST_CASE("glTF: arm.glb imports mesh, skin and clip with known values") {
     CHECK(pivot.y == doctest::Approx(0.0).epsilon(1e-5));
     CHECK(pivot.z == doctest::Approx(0.0).epsilon(1e-5));
 
-    // ---- Clip ----
-    CHECK(scene->clip.duration == doctest::Approx(1.0));
-    REQUIRE(scene->clip.tracks.size() == 2);
-    CHECK(scene->clip.tracks[1].times.size() == 2);
+    // ---- Active clip (all clips are covered by the selection test below) ----
+    REQUIRE(scene->active_clip() != nullptr);
+    const anim::AnimationClip& clip = *scene->active_clip();
+    CHECK(clip.name == "flex");
+    CHECK(clip.duration == doctest::Approx(1.0));
+    REQUIRE(clip.tracks.size() == 2);
+    CHECK(clip.tracks[1].times.size() == 2);
 
     // ---- Pose at mid-clip matches the procedural animation (45 degrees) --
     std::array<math::Matrix4x4, 2> skin{};
-    anim::evaluate_pose(scene->skeleton, scene->clip, 0.5F, skin);
+    anim::evaluate_pose(scene->skeleton, clip, 0.5F, skin);
     const math::Vector4 tip = skin[1].transform_point({0, 2, 0, 1});
     CHECK(tip.x == doctest::Approx(-0.7071).epsilon(1e-3));
     CHECK(tip.y == doctest::Approx(1.7071).epsilon(1e-3));
     // Bind pose (t=0) is the identity for both bones.
-    anim::evaluate_pose(scene->skeleton, scene->clip, 0.0F, skin);
+    anim::evaluate_pose(scene->skeleton, clip, 0.0F, skin);
     const math::Vector4 bind_tip = skin[1].transform_point({0, 2, 0, 1});
     CHECK(bind_tip.x == doctest::Approx(0.0).epsilon(1e-4));
     CHECK(bind_tip.y == doctest::Approx(2.0).epsilon(1e-4));
+}
+
+TEST_CASE("glTF: all clips import with stable names and runtime selection") {
+    auto scene = asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/arm.glb", 1);
+    REQUIRE_MESSAGE(scene.has_value(), scene.error());
+    REQUIRE(scene->clips.size() == 3);
+    CHECK(scene->clip_index == 1);
+    REQUIRE(scene->active_clip() != nullptr);
+    CHECK(scene->active_clip()->name == "flex_fast");
+    CHECK(scene->active_clip()->duration == doctest::Approx(0.5));
+    CHECK(scene->clips[0].name == "flex");
+    CHECK(scene->clips[1].name == "flex_fast");
+    CHECK(scene->clips[2].name == "animation_2");
+    CHECK(scene->find_clip("flex") == &scene->clips[0]);
+    CHECK(scene->find_clip("missing") == nullptr);
+
+    CHECK(scene->select_clip("flex"));
+    CHECK(scene->clip_index == 0);
+    CHECK(scene->active_clip()->duration == doctest::Approx(1.0));
+    CHECK(scene->select_clip("animation_2"));
+    CHECK(scene->clip_index == 2);
+    CHECK(!scene->select_clip("missing"));
+    CHECK(scene->clip_index == 2); // failed selection leaves the active clip unchanged
+
+    std::array<math::Matrix4x4, 2> skin{};
+    anim::evaluate_pose(scene->skeleton, *scene->active_clip(), 0.5F, skin);
+    const math::Vector4 tip = skin[1].transform_point({0, 2, 0, 1});
+    CHECK(tip.x == doctest::Approx(0.0).epsilon(1e-4));
+    CHECK(tip.y == doctest::Approx(2.0).epsilon(1e-4));
+
+    const auto out_of_range =
+        asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/arm.glb", 3);
+    CHECK(!out_of_range.has_value());
+
+    asset::SkinnedScene empty;
+    CHECK(empty.active_clip() == nullptr);
+    CHECK(empty.find_clip("flex") == nullptr);
+    CHECK(!empty.select_clip("flex"));
 }
 
 TEST_CASE("glTF: importer reports errors for missing files") {

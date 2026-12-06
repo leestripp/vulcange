@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,13 @@ struct SkinnedMesh {
 struct SkinnedScene {
     SkinnedMesh mesh;
     anim::Skeleton skeleton;
-    anim::AnimationClip clip; // animation selected by animation_index
+    std::vector<anim::AnimationClip> clips; // all source animations, in asset order
+    std::size_t clip_index = 0;             // active index selected at load/runtime
+
+    [[nodiscard]] const anim::AnimationClip* active_clip() const noexcept;
+    [[nodiscard]] const anim::AnimationClip* find_clip(std::string_view name) const noexcept;
+    bool select_clip(std::string_view name) noexcept;
+
     // World transform of the skeleton root's ancestors (e.g. the glTF
     // "Armature" node's scale/rotation). Per the glTF spec a skinned mesh
     // ignores its own node transform, so this must be applied by the caller
@@ -36,7 +43,9 @@ struct SkinnedScene {
     math::Matrix4x4 root_transform;
 };
 
-// animation_index selects which glTF animation becomes `clip` (0 = first).
+// Imports every animation with its source name (or "animation_N" when unnamed).
+// animation_index selects active_clip() (0 = first); select_clip() switches by ID.
+// Duplicate source names are rejected so IDs remain unambiguous.
 [[nodiscard]] std::expected<SkinnedScene, std::string>
 load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index = 0);
 

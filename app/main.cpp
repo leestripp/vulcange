@@ -1,17 +1,20 @@
 // vulcanGE live demo (Phase 4): glTF skinned-character showcase.
-// Loads Fox (Walk), CesiumMan and BrainStem via the fastgltf importer
+// Loads Fox, KayKit Mage and Quatern i us Robot via the fastgltf importer
 // (vge::asset), evaluates skeletal animation on the CPU (vge::anim),
 // skins on the GPU (compute LBS) and draws through the deferred
 // G-Buffer chain next to a meshlet ground plane. Jolt physics
 // props (Plan §11) drop onto the ground, stepped at 60 Hz on the
 // task graph with interpolated rendering; open the console (`)
-// and type 'drop 64' for more. Close the window or ESC to quit.
+// and type 'drop 64' for more. Tab selects a character; 1-6 change
+// animation, A toggles autopilot. Close the window or ESC to quit.
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <numbers>
 #include <print>
 #include <vector>
@@ -135,7 +138,17 @@ void set_viewport_scissor(VkCommandBuffer cmd, VkExtent2D e) {
     return m;
 }
 
-// A loaded glTF character with its GPU skinning resources.
+enum class CharacterKind : std::uint8_t { fox, mage, robot };
+enum class ManualContinuation : std::uint8_t { none, idle, sit_idle };
+
+struct DemoStep {
+    const char* clip = "";
+    anim::PlaybackMode mode = anim::PlaybackMode::loop;
+    float hold_s = 0.0F; // loop: total duration; once: dwell after completion
+    float fade_s = 0.4F;
+};
+
+// A loaded glTF character with its GPU skinning and animation resources.
 struct Character {
     asset::SkinnedScene scene;
     gpu::Buffer bind_vert_buf;
@@ -143,18 +156,140 @@ struct Character {
     gpu::Buffer palette_buf;
     gpu::Buffer out_vert_buf;
     gpu::Buffer index_buf;
-    std::vector<math::Matrix4x4> pose;
+    anim::AnimationPlayer player;
+    std::vector<math::Matrix4x4> pose;                     // GPU skinning palette
     math::Matrix4x4 model = math::Matrix4x4::identity(); // initial local
     core::NodeId node = core::invalid_node;              // scene graph node
     std::uint32_t vertex_count = 0;
     std::uint32_t index_count = 0;
-    float speed = 1.0F;
-    float time_offset = 0.0F;
     // Bindless indices, refreshed every frame at registration time.
     std::uint32_t i_bind = 0, i_skin = 0, i_palette = 0, i_out = 0, i_index = 0;
     std::uint32_t tex_index = 0;
     const char* name = "";
+    CharacterKind kind = CharacterKind::fox;
+
+    std::vector<DemoStep> steps;
+    std::size_t step_index = 0;
+    float step_elapsed = 0.0F;
+    bool auto_play = true;
+    bool seated = false;
+    ManualContinuation manual_after = ManualContinuation::none;
 };
+
+[[nodiscard]] const char* idle_clip(const Character& c) {
+    switch (c.kind) {
+    case CharacterKind::fox:
+        return "Survey";
+    case CharacterKind::mage:
+        return "Idle";
+    case CharacterKind::robot:
+        return "Robot_Idle";
+    }
+    std::unreachable();
+}
+
+bool transition_clip(Character& c, const char* name, anim::PlaybackMode mode, float fade_s) {
+    const anim::AnimationClip* clip = c.scene.find_clip(name);
+    if (clip == nullptr) return false;
+    (void)c.scene.select_clip(clip->name);
+    c.player.transition_to(*clip, fade_s, mode);
+    return true;
+}
+
+void start_demo_step(Character& c) {
+    if (c.steps.empty()) return;
+    c.step_index %= c.steps.size();
+    const DemoStep& step = c.steps[c.step_index];
+    (void)transition_clip(c, step.clip, step.mode, step.fade_s);
+    c.step_elapsed = 0.0F;
+    c.manual_after = ManualContinuation::none;
+}
+
+void set_demo_steps(Character& c, std::initializer_list<DemoStep> steps) {
+    c.steps = steps;
+    c.step_index = 0;
+    c.auto_play = true;
+    start_demo_step(c);
+}
+
+void manual_action(Character& c, int action) {
+    if (action < 1 || action > 6) return;
+    c.auto_play = false;
+    c.manual_after = ManualContinuation::none;
+    if (action != 4) c.seated = false;
+
+    const char* clip = idle_clip(c);
+    anim::PlaybackMode mode = anim::PlaybackMode::loop;
+    ManualContinuation after = ManualContinuation::none;
+    if (action == 2) {
+        clip = c.kind == CharacterKind::fox ? "Walk"
+               : c.kind == CharacterKind::mage ? "Walking_A"
+                                               : "Robot_Walking";
+    } else if (action == 3) {
+        clip = c.kind == CharacterKind::fox ? "Run"
+               : c.kind == CharacterKind::mage ? "Running_A"
+                                               : "Robot_Running";
+    } else if (action == 4) {
+        if (c.kind == CharacterKind::mage) {
+            clip = c.seated ? "Sit_Floor_StandUp" : "Sit_Floor_Down";
+            mode = anim::PlaybackMode::once;
+            after = c.seated ? ManualContinuation::idle : ManualContinuation::sit_idle;
+            c.seated = !c.seated;
+        } else if (c.kind == CharacterKind::robot) {
+            clip = c.seated ? "Robot_Standing" : "Robot_Sitting";
+            mode = anim::PlaybackMode::once;
+            after = c.seated ? ManualContinuation::idle : ManualContinuation::none;
+            c.seated = !c.seated;
+        }
+        // Fox has no sit clip: 4 selects its Survey/look-around animation.
+    } else if (action == 5) {
+        clip = c.kind == CharacterKind::fox ? "Survey"
+               : c.kind == CharacterKind::mage ? "Cheer"
+                                               : "Robot_Dance";
+        if (c.kind == CharacterKind::mage) {
+            mode = anim::PlaybackMode::once;
+            after = ManualContinuation::idle;
+        }
+    } else if (action == 6) {
+        clip = c.kind == CharacterKind::fox ? "Survey"
+               : c.kind == CharacterKind::mage ? "Hit_A"
+                                               : "Robot_Wave";
+        if (c.kind != CharacterKind::fox) {
+            mode = anim::PlaybackMode::once;
+            after = ManualContinuation::idle;
+        }
+    }
+    c.manual_after = after;
+    (void)transition_clip(c, clip, mode, 0.35F);
+}
+
+void update_character(Character& c, float dt_s) {
+    if (c.auto_play && !c.steps.empty()) {
+        const DemoStep& step = c.steps[c.step_index];
+        bool advance = false;
+        if (step.mode == anim::PlaybackMode::loop) {
+            c.step_elapsed += dt_s;
+            advance = c.step_elapsed >= step.hold_s;
+        } else if (c.player.finished()) {
+            c.step_elapsed += dt_s;
+            advance = c.step_elapsed >= step.hold_s;
+        }
+        if (advance) {
+            c.step_index = (c.step_index + 1) % c.steps.size();
+            start_demo_step(c);
+        }
+    } else if (!c.auto_play && c.manual_after != ManualContinuation::none &&
+               c.player.finished()) {
+        const ManualContinuation after = c.manual_after;
+        c.manual_after = ManualContinuation::none;
+        if (after == ManualContinuation::sit_idle) {
+            (void)transition_clip(c, "Sit_Floor_Idle", anim::PlaybackMode::loop, 0.2F);
+        } else {
+            (void)transition_clip(c, idle_clip(c), anim::PlaybackMode::loop, 0.25F);
+        }
+    }
+    (void)c.player.update(c.scene.skeleton, dt_s);
+}
 
 } // namespace
 
@@ -214,19 +349,22 @@ int main() {
     };
 
     // ---- Characters (glTF skinned meshes) ----
-    auto load_character = [&](const char* file, std::size_t anim_index,
-                              const math::Matrix4x4& placement, float speed, float time_offset,
-                              const char* name) {
+    auto load_character = [&](const char* file, const char* initial_clip,
+                              const math::Matrix4x4& placement, const char* name,
+                              CharacterKind kind) {
         Character c;
-        auto scene = asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/" + file, anim_index);
+        auto scene = asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/" + file);
         if (!scene) {
             std::println(stderr, "{}: {}", name, scene.error());
             std::exit(1);
         }
         c.scene = std::move(*scene);
+        if (!c.scene.select_clip(initial_clip)) {
+            std::println(stderr, "{}: missing initial clip {}", name, initial_clip);
+            std::exit(1);
+        }
         c.name = name;
-        c.speed = speed;
-        c.time_offset = time_offset;
+        c.kind = kind;
         c.vertex_count = static_cast<std::uint32_t>(c.scene.mesh.vertices.size() / 8);
         c.index_count = static_cast<std::uint32_t>(c.scene.mesh.indices.size());
         c.model = placement * c.scene.root_transform;
@@ -240,24 +378,55 @@ int main() {
         c.out_vert_buf = make_buf(c.scene.mesh.vertices.size() * 4, false, "skinned_verts");
         c.index_buf = make_buf(c.scene.mesh.indices.size() * 4, true, "indices");
         write_buf(c.index_buf, c.scene.mesh.indices);
-        std::println("{}: {} verts, {} tris, {} bones, clip {:.2f}s", name, c.vertex_count,
-                     c.index_count / 3, bones, c.scene.clip.duration);
+        const auto* active_clip = c.scene.active_clip();
+        c.player.play(*active_clip);
+        std::println("{}: {} verts, {} tris, {} bones, {} clips, active {} ({:.2f}s)", name,
+                     c.vertex_count, c.index_count / 3, bones, c.scene.clips.size(),
+                     active_clip != nullptr ? active_clip->name : "<none>",
+                     active_clip != nullptr ? active_clip->duration : 0.0F);
         return c;
     };
 
     std::vector<Character> characters;
     core::SceneGraph scene; // §4.2 flat hierarchy: ground/chars/balls
     // Fox is authored ~100x real size with no scale node; shrink + lay along X.
-    characters.push_back(load_character("Fox/Fox.glb", 1, // "Walk"
+    characters.push_back(load_character("Fox/Fox.glb", "Survey",
                                         trs({-2.6F, 0.0F, 0.0F, 0}, 1.35F, 0.022F),
-                                        1.0F, 0.0F, "Fox(walk)"));
-    characters.push_back(load_character("CesiumMan/CesiumMan.glb", 0,
-                                        trs({-0.2F, 0.0F, 0.9F, 0}, 0.15F, 1.15F),
-                                        1.0F, 0.4F, "CesiumMan"));
-    characters.push_back(load_character("BrainStem/BrainStem.glb", 0,
-                                        trs({2.3F, 0.0F, 0.1F, 0}, -0.5F, 1.0F),
-                                        1.0F, 0.8F, "BrainStem"));
+                                        "Fox", CharacterKind::fox));
+    characters.push_back(load_character("KayKit/Mage.glb", "Idle",
+                                        trs({-0.2F, 0.0F, 0.4F, 0}, 0.15F, 0.9F),
+                                        "Mage", CharacterKind::mage));
+    characters.push_back(load_character("Quaternius/Robot.glb", "Robot_Idle",
+                                        trs({2.3F, 0.0F, 0.1F, 0}, -0.5F, 0.5F),
+                                        "Robot", CharacterKind::robot));
+
+    set_demo_steps(characters[0], {
+        {"Survey", anim::PlaybackMode::loop, 3.0F, 0.6F},
+        {"Walk", anim::PlaybackMode::loop, 4.0F, 0.35F},
+        {"Run", anim::PlaybackMode::loop, 3.0F, 0.3F},
+        {"Walk", anim::PlaybackMode::loop, 3.0F, 0.35F},
+    });
+    set_demo_steps(characters[1], {
+        {"Idle", anim::PlaybackMode::loop, 3.0F, 0.5F},
+        {"Walking_A", anim::PlaybackMode::loop, 4.0F, 0.4F},
+        {"Running_A", anim::PlaybackMode::loop, 3.0F, 0.3F},
+        {"Walking_A", anim::PlaybackMode::loop, 2.0F, 0.35F},
+        {"Sit_Floor_Down", anim::PlaybackMode::once, 0.2F, 0.3F},
+        {"Sit_Floor_Idle", anim::PlaybackMode::loop, 3.0F, 0.25F},
+        {"Sit_Floor_StandUp", anim::PlaybackMode::once, 0.1F, 0.3F},
+        {"Cheer", anim::PlaybackMode::once, 0.2F, 0.35F},
+    });
+    set_demo_steps(characters[2], {
+        {"Robot_Idle", anim::PlaybackMode::loop, 3.0F, 0.5F},
+        {"Robot_Walking", anim::PlaybackMode::loop, 3.0F, 0.35F},
+        {"Robot_Running", anim::PlaybackMode::loop, 3.0F, 0.3F},
+        {"Robot_Dance", anim::PlaybackMode::loop, 4.0F, 0.4F},
+        {"Robot_Sitting", anim::PlaybackMode::once, 2.0F, 0.25F},
+        {"Robot_Standing", anim::PlaybackMode::once, 0.1F, 0.25F},
+        {"Robot_Wave", anim::PlaybackMode::once, 0.2F, 0.3F},
+    });
     for (auto& c : characters) {
+        (void)c.player.update(c.scene.skeleton, 0.0F); // initialize before a zero-tick frame
         c.node = scene.create_node(core::invalid_node, c.model);
     }
 
@@ -525,8 +694,8 @@ int main() {
 
     auto ground_tex = solid_texture(96, 128, 82, "ground_green");
     auto fox_tex = solid_texture(206, 120, 52, "fox_orange");
-    auto cesium_tex = solid_texture(120, 140, 180, "cesium_blue");
-    auto brain_tex = solid_texture(150, 168, 140, "brainstem_sage");
+    auto mage_tex = solid_texture(116, 82, 180, "mage_purple");
+    auto robot_tex = solid_texture(205, 112, 48, "robot_orange");
     auto ball_tex = solid_texture(196, 64, 64, "ball_red");
 
     // ---- HUD: MSDF font atlas + dynamic quad batch (Plan §15) ----
@@ -909,6 +1078,19 @@ int main() {
         "Gameplay", "DropBalls", {{platform::InputSource::key, GLFW_KEY_B}});
     const platform::ActionId act_kick = input.define_action(
         "Gameplay", "Kick", {{platform::InputSource::key, GLFW_KEY_SPACE}});
+    const platform::ActionId act_next_character = input.define_action(
+        "Gameplay", "NextCharacter", {{platform::InputSource::key, GLFW_KEY_TAB}});
+    const platform::ActionId act_auto = input.define_action(
+        "Gameplay", "AutoAnimation", {{platform::InputSource::key, GLFW_KEY_A}});
+    const std::array animation_actions = {
+        input.define_action("Gameplay", "Idle", {{platform::InputSource::key, GLFW_KEY_1}}),
+        input.define_action("Gameplay", "Walk", {{platform::InputSource::key, GLFW_KEY_2}}),
+        input.define_action("Gameplay", "Run", {{platform::InputSource::key, GLFW_KEY_3}}),
+        input.define_action("Gameplay", "SitStand", {{platform::InputSource::key, GLFW_KEY_4}}),
+        input.define_action("Gameplay", "Action", {{platform::InputSource::key, GLFW_KEY_5}}),
+        input.define_action("Gameplay", "React", {{platform::InputSource::key, GLFW_KEY_6}}),
+    };
+    std::size_t selected_character = 0;
 
     math::Vector4 last_eye{0.0F, 2.1F, 5.6F, 1.0F}; // kick origin (last camera pos)
 
@@ -980,6 +1162,22 @@ int main() {
         if (!console_open && !console_was_open && input.pressed(act_kick)) {
             events.publish(KickEvent{last_eye});
         }
+        if (!console_open && !console_was_open) {
+            if (input.pressed(act_next_character)) {
+                selected_character = (selected_character + 1) % characters.size();
+            }
+            Character& selected = characters[selected_character];
+            if (input.pressed(act_auto)) {
+                selected.auto_play = !selected.auto_play;
+                selected.manual_after = ManualContinuation::none;
+                if (selected.auto_play) start_demo_step(selected);
+            }
+            for (std::size_t i = 0; i < animation_actions.size(); ++i) {
+                if (input.pressed(animation_actions[i])) {
+                    manual_action(selected, static_cast<int>(i + 1));
+                }
+            }
+        }
 
         const auto frame_now = std::chrono::steady_clock::now();
         const float dt = std::chrono::duration<float>(frame_now - prev_frame).count();
@@ -1013,7 +1211,7 @@ int main() {
         // Rebuild the HUD quad batch (FPS + captions) and upload it.
         if (hud_enabled) {
             hud_quads.clear();
-            ui::layout_text(*atlas_result, "vulcanGE - Phase 4: skinned glTF showcase",
+            ui::layout_text(*atlas_result, "vulcanGE - animation blending playground",
                             24.0F, 44.0F, 30.0F, hud_quads);
             double phys_ms = 0.0;
             for (const auto& z : cpu_prof.zones()) {
@@ -1028,10 +1226,32 @@ int main() {
                 : clock.time_scale() != 1.0 ? std::format(" [x{:.2f}]", clock.time_scale())
                                             : "");
             ui::layout_text(*atlas_result, stats, 24.0F, 74.0F, 20.0F, hud_quads);
+            float character_y = static_cast<float>(extent.height) - 112.0F;
+            for (std::size_t i = 0; i < characters.size(); ++i) {
+                const Character& c = characters[i];
+                const auto* clip = c.player.current_clip();
+                const std::string blend = c.player.transitioning()
+                                              ? std::format(" | blend {:.0f}%",
+                                                            c.player.transition_progress() * 100.0F)
+                                              : "";
+                ui::layout_text(*atlas_result,
+                                std::format("{} {} | {} | {}{}", i == selected_character ? ">" : " ",
+                                            c.name, clip != nullptr ? clip->name : "<none>",
+                                            c.auto_play ? "auto" : "manual", blend),
+                                24.0F, character_y, 16.0F, hud_quads);
+                character_y += 21.0F;
+            }
+            const Character& selected = characters[selected_character];
+            ui::layout_text(
+                *atlas_result,
+                std::format("Tab select ({}) | A auto {} | 1 idle 2 walk 3 run 4 sit/stand "
+                            "5 cheer/dance 6 hit/wave | ESC quit",
+                            selected.name, selected.auto_play ? "on" : "off"),
+                24.0F, static_cast<float>(extent.height) - 43.0F, 16.0F, hud_quads);
             ui::layout_text(*atlas_result,
-                            audio_eng ? "CPU pose eval -> GPU compute skinning | audio on"
-                                      : "CPU pose eval -> GPU compute skinning | audio off",
-                            24.0F, static_cast<float>(extent.height) - 20.0F, 18.0F,
+                            audio_eng ? "B balls | Space kick | ` console | audio on"
+                                      : "B balls | Space kick | ` console | audio off",
+                            24.0F, static_cast<float>(extent.height) - 21.0F, 16.0F,
                             hud_quads);
             if (console_open) {
                 // Translucent panel over the top of the screen.
@@ -1093,7 +1313,6 @@ int main() {
 
         // Orbiting camera.
         const float cam_radius = static_cast<float>(cvars.get_float("cam_radius", 5.6));
-        const float anim_speed = static_cast<float>(cvars.get_float("anim_speed", 1.0));
         const float angle = t * 0.22F;
         core::Camera camera =
             core::Camera::look_at({cam_radius * std::sin(angle), 2.1F,
@@ -1142,12 +1361,15 @@ int main() {
         (void)light_buf->write(std::span<const std::byte>(
             reinterpret_cast<const std::byte*>(light_data.data()), light_data.size() * 4));
 
-        // CPU pose evaluation -> palette upload (per character).
+        // Fixed-tick clip playback/crossfades -> CPU pose -> GPU palette.
         auto anim_zone = cpu_prof.scope("anim_pose");
+        for (std::uint32_t tick = 0; tick < sim_ticks; ++tick) {
+            for (auto& c : characters) {
+                update_character(c, static_cast<float>(clock.tick_dt()));
+            }
+        }
         for (auto& c : characters) {
-            anim::evaluate_pose(c.scene.skeleton, c.scene.clip,
-                                t * anim_speed * c.speed + c.time_offset,
-                                c.pose);
+            anim::compose_skinning(c.scene.skeleton, c.player.pose(), c.pose);
             (void)c.palette_buf.write(std::span<const std::byte>(
                 reinterpret_cast<const std::byte*>(c.pose.data()),
                 c.pose.size() * sizeof(math::Matrix4x4)));
@@ -1454,8 +1676,8 @@ int main() {
         ground_tex_index = reg_tex(ground_tex.view());
         ball_tex_index = reg_tex(ball_tex.view());
         characters[0].tex_index = reg_tex(fox_tex.view());
-        characters[1].tex_index = reg_tex(cesium_tex.view());
-        characters[2].tex_index = reg_tex(brain_tex.view());
+        characters[1].tex_index = reg_tex(mage_tex.view());
+        characters[2].tex_index = reg_tex(robot_tex.view());
         lighting_push.normal_idx = reg_tex(fg.texture_view(gb_normal));
         lighting_push.albedo_idx = reg_tex(fg.texture_view(gb_albedo));
         lighting_push.material_idx = reg_tex(fg.texture_view(gb_material));
