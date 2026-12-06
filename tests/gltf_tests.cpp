@@ -32,9 +32,9 @@ TEST_CASE("glTF: arm.glb imports mesh, skin and clip with known values") {
     REQUIRE_MESSAGE(scene.has_value(), scene.error());
 
     // ---- Mesh ----
-    CHECK(scene->mesh.vertices.size() == 72 * 8);
-    CHECK(scene->mesh.skin.size() == 72 * 8);
-    CHECK(scene->mesh.indices.size() == 384);
+    CHECK(scene->mesh.vertices.size() == 75 * 8);
+    CHECK(scene->mesh.skin.size() == 75 * 8);
+    CHECK(scene->mesh.indices.size() == 387);
     // First vertex: (radius, 0, 0), normal +x, full weight on bone 0.
     CHECK(scene->mesh.vertices[0] == doctest::Approx(0.15).epsilon(1e-6));
     CHECK(scene->mesh.vertices[1] == doctest::Approx(0.0));
@@ -44,6 +44,19 @@ TEST_CASE("glTF: arm.glb imports mesh, skin and clip with known values") {
     // Last vertex (top ring): full weight on bone 1.
     CHECK(scene->mesh.skin[71 * 8 + 1] == 1);
     CHECK(weight_bits(scene->mesh.skin[71 * 8 + 5]) == doctest::Approx(1.0));
+    // Appended rigid elbow marker: bind-world bake includes elbow translation,
+    // node translation and 2x scale, with one full-weight elbow joint.
+    constexpr std::size_t rigid = 72;
+    CHECK(scene->mesh.vertices[rigid * 8 + 0] == doctest::Approx(0.25F));
+    CHECK(scene->mesh.vertices[rigid * 8 + 1] == doctest::Approx(1.5F));
+    CHECK(scene->mesh.vertices[rigid * 8 + 2] == doctest::Approx(0.0F));
+    CHECK(scene->mesh.vertices[(rigid + 1) * 8 + 0] == doctest::Approx(2.25F));
+    CHECK(scene->mesh.vertices[(rigid + 2) * 8 + 1] == doctest::Approx(3.5F));
+    CHECK(scene->mesh.vertices[rigid * 8 + 5] == doctest::Approx(1.0F)); // normal.z
+    CHECK(scene->mesh.skin[rigid * 8 + 0] == 1);
+    CHECK(scene->mesh.skin[rigid * 8 + 1] == 0);
+    CHECK(weight_bits(scene->mesh.skin[rigid * 8 + 4]) == doctest::Approx(1.0F));
+    CHECK(weight_bits(scene->mesh.skin[rigid * 8 + 5]) == doctest::Approx(0.0F));
 
     // ---- Skeleton ----
     REQUIRE(scene->skeleton.parents.size() == 2);
@@ -69,6 +82,12 @@ TEST_CASE("glTF: arm.glb imports mesh, skin and clip with known values") {
     const math::Vector4 tip = skin[1].transform_point({0, 2, 0, 1});
     CHECK(tip.x == doctest::Approx(-0.7071).epsilon(1e-3));
     CHECK(tip.y == doctest::Approx(1.7071).epsilon(1e-3));
+    const math::Vector4 rigid_point = skin[1].transform_point(
+        {scene->mesh.vertices[rigid * 8 + 0], scene->mesh.vertices[rigid * 8 + 1],
+         scene->mesh.vertices[rigid * 8 + 2], 1.0F});
+    CHECK(rigid_point.x == doctest::Approx(-0.1767767F).epsilon(1e-4));
+    CHECK(rigid_point.y == doctest::Approx(1.5303301F).epsilon(1e-4));
+    CHECK(rigid_point.z == doctest::Approx(0.0F).epsilon(1e-5));
     // Bind pose (t=0) is the identity for both bones.
     anim::evaluate_pose(scene->skeleton, clip, 0.0F, skin);
     const math::Vector4 bind_tip = skin[1].transform_point({0, 2, 0, 1});

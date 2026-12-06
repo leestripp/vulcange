@@ -35,6 +35,14 @@ def build_glb(path: str) -> None:
             c, d = a + rv, b + rv
             indices += [a, c, b, b, c, d]
 
+    # A rigid marker triangle parented to the elbow. It deliberately has no
+    # JOINTS_0/WEIGHTS_0: the importer must bake this node transform and bind
+    # every vertex to the elbow. Scale verifies normal/position handling.
+    rigid_positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    rigid_normals = [0.0, 0.0, 1.0] * 3
+    rigid_uvs = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    rigid_indices = [0, 1, 2]
+
     # Column-major mat4s: identity, translate(0, -1, 0).
     ibms = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
             1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1]
@@ -56,6 +64,10 @@ def build_glb(path: str) -> None:
         struct.pack(f"{len(anim_quats)}f", *anim_quats),
         struct.pack(f"{len(fast_times)}f", *fast_times),
         struct.pack(f"{len(static_quats)}f", *static_quats),
+        struct.pack(f"{len(rigid_positions)}f", *rigid_positions),
+        struct.pack(f"{len(rigid_normals)}f", *rigid_normals),
+        struct.pack(f"{len(rigid_uvs)}f", *rigid_uvs),
+        struct.pack(f"{len(rigid_indices)}H", *rigid_indices),
     ]
 
     bin_blob = b""
@@ -84,6 +96,11 @@ def build_glb(path: str) -> None:
         {"bufferView": 9, "componentType": 5126, "count": 2, "type": "SCALAR",
          "min": [0.0], "max": [0.5]},
         {"bufferView": 10, "componentType": 5126, "count": 2, "type": "VEC4"},
+        {"bufferView": 11, "componentType": 5126, "count": 3, "type": "VEC3",
+         "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+        {"bufferView": 12, "componentType": 5126, "count": 3, "type": "VEC3"},
+        {"bufferView": 13, "componentType": 5126, "count": 3, "type": "VEC2"},
+        {"bufferView": 14, "componentType": 5123, "count": 3, "type": "SCALAR"},
     ]
 
     doc = {
@@ -93,12 +110,20 @@ def build_glb(path: str) -> None:
         "nodes": [
             {"name": "root", "translation": [0, 0, 0], "rotation": [0, 0, 0, 1],
              "children": [1]},
-            {"name": "elbow", "translation": [0, 1, 0], "rotation": [0, 0, 0, 1]},
+            {"name": "elbow", "translation": [0, 1, 0], "rotation": [0, 0, 0, 1],
+             "children": [3]},
             {"name": "arm", "mesh": 0, "skin": 0},
+            {"name": "elbow_marker", "mesh": 1, "translation": [0.25, 0.5, 0.0],
+             "scale": [2.0, 2.0, 2.0]},
         ],
-        "meshes": [{"primitives": [{"attributes": {
-            "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
-            "JOINTS_0": 3, "WEIGHTS_0": 4}, "indices": 5, "mode": 4}]}],
+        "meshes": [
+            {"primitives": [{"attributes": {
+                "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
+                "JOINTS_0": 3, "WEIGHTS_0": 4}, "indices": 5, "mode": 4}]},
+            {"primitives": [{"attributes": {
+                "POSITION": 11, "NORMAL": 12, "TEXCOORD_0": 13},
+                "indices": 14, "mode": 4}]},
+        ],
         "skins": [{"joints": [0, 1], "inverseBindMatrices": 6, "skeleton": 0}],
         "animations": [
             {"name": "flex",
@@ -125,7 +150,8 @@ def build_glb(path: str) -> None:
         f.write(json_blob)
         f.write(struct.pack("<II", len(bin_blob), 0x004E4942))
         f.write(bin_blob)
-    print(f"wrote {path}: {total} bytes, {n_vert} verts, {len(indices)} indices")
+    print(f"wrote {path}: {total} bytes, {n_vert + 3} verts, "
+          f"{len(indices) + len(rigid_indices)} indices")
 
 
 if __name__ == "__main__":

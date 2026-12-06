@@ -351,9 +351,11 @@ int main() {
     // ---- Characters (glTF skinned meshes) ----
     auto load_character = [&](const char* file, const char* initial_clip,
                               const math::Matrix4x4& placement, const char* name,
-                              CharacterKind kind) {
+                              CharacterKind kind,
+                              std::span<const std::string_view> excluded_rigid_nodes = {}) {
         Character c;
-        auto scene = asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/" + file);
+        auto scene = asset::load_gltf_skinned(std::string(VGE_ASSET_DIR) + "/" + file, 0,
+                                              excluded_rigid_nodes);
         if (!scene) {
             std::println(stderr, "{}: {}", name, scene.error());
             std::exit(1);
@@ -393,9 +395,13 @@ int main() {
     characters.push_back(load_character("Fox/Fox.glb", "Survey",
                                         trs({-2.6F, 0.0F, 0.0F, 0}, 1.35F, 0.022F),
                                         "Fox", CharacterKind::fox));
+    // The CC0 pack includes alternate books and one/two-handed weapons at the
+    // same attachment points. Keep the hat, cape and one-handed wand visible.
+    constexpr std::string_view mage_excluded_attachments[] = {"Spellbook", "Spellbook_open",
+                                                               "2H_Staff"};
     characters.push_back(load_character("KayKit/Mage.glb", "Idle",
                                         trs({-0.2F, 0.0F, 0.4F, 0}, 0.15F, 0.9F),
-                                        "Mage", CharacterKind::mage));
+                                        "Mage", CharacterKind::mage, mage_excluded_attachments));
     characters.push_back(load_character("Quaternius/Robot.glb", "Robot_Idle",
                                         trs({2.3F, 0.0F, 0.1F, 0}, -0.5F, 0.5F),
                                         "Robot", CharacterKind::robot));
@@ -1211,6 +1217,28 @@ int main() {
         // Rebuild the HUD quad batch (FPS + captions) and upload it.
         if (hud_enabled) {
             hud_quads.clear();
+            const auto& solid_cell = atlas_result->glyphs[0];
+            auto append_panel = [&](float x0, float y0, float x1, float y1, float alpha) {
+                ui::UiQuad panel{};
+                panel.x0 = x0;
+                panel.y0 = y0;
+                panel.x1 = x1;
+                panel.y1 = y1;
+                panel.uv0[0] = solid_cell.uv0[0] + 0.001F;
+                panel.uv0[1] = solid_cell.uv0[1] + 0.001F;
+                panel.uv1[0] = solid_cell.uv1[0] - 0.001F;
+                panel.uv1[1] = solid_cell.uv1[1] - 0.001F;
+                panel.color[0] = 0.02F;
+                panel.color[1] = 0.03F;
+                panel.color[2] = 0.05F;
+                panel.color[3] = alpha;
+                hud_quads.push_back(panel);
+            };
+            append_panel(12.0F, 26.0F, static_cast<float>(extent.width) - 12.0F, 102.0F,
+                         0.68F);
+            append_panel(12.0F, static_cast<float>(extent.height) - 124.0F,
+                         static_cast<float>(extent.width) - 12.0F,
+                         static_cast<float>(extent.height) - 8.0F, 0.68F);
             ui::layout_text(*atlas_result, "vulcanGE - animation blending playground",
                             24.0F, 44.0F, 30.0F, hud_quads);
             double phys_ms = 0.0;

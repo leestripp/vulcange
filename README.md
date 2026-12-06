@@ -48,14 +48,21 @@ Each `SkinnedScene` retains every imported `AnimationClip`. Source names are
 stable runtime IDs (unnamed clips become `animation_N`), duplicate names are
 rejected, and `select_clip()` switches the active clip without discarding the
 others. Independent translation/rotation source timelines are merged and
-resampled safely, including KayKit's unequal key counts.
+resampled safely, including KayKit's unequal key counts. Rigid mesh nodes
+parented to joints are also imported: their bind-world transforms are baked,
+normals use inverse-transpose transformation, and vertices receive one
+full-weight parent joint. This keeps Robot body parts and Mage attachments
+visible through every clip. Named rigid-node exclusions let applications choose
+between alternate attachments without modifying the source GLB.
 
 The sandbox now runs scripted and manual animation transitions for the Fox,
 KayKit Mage (76 clips), and Quaternius Robot (14 clips). These scripts are not a
 general deterministic state machine. Locomotion blend spaces, masked/additive
 layers, retargeting, root-motion/events, and a blended-pose GPU golden test
 remain roadmap work. Character materials are still solid demo colors rather
-than imported glTF textures/material factors.
+than imported glTF textures/material factors. The Mage keeps its hat, cape and
+one-handed wand; alternate spellbooks and the two-handed staff are excluded by
+node name. Translucent HUD panels keep clip/blend readouts legible.
 
 The remaining multi-clip runtime—including idle/walk/run, sit/stand, hit/death
 states, timed transitions, root-motion continuity, and tests—is specified in

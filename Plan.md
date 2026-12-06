@@ -620,7 +620,10 @@ sampling, normalized two-pose TRS blending before hierarchy composition, and
 in-place pose snapshots. `PoseCrossfade` now advances linear/smooth-step timed
 transitions and can restart from the displayed pose without snapping. The glTF
 boundary imports every named clip, generates deterministic IDs for unnamed
-clips, and safely merges unequal translation/rotation timelines. `AnimationPlayer`
+clips, and safely merges unequal translation/rotation timelines. Rigid mesh
+nodes parented to joints are bind-world baked and imported with full-weight
+single-joint skinning; named exclusions select alternate attachments.
+`AnimationPlayer`
 provides looping/one-shot playback, exact final-key clamping, and clip-aware
 crossfades. The sandbox exercises these primitives with scripted and manual Fox,
 Mage, and Robot transitions; those scripts are not a general state machine.

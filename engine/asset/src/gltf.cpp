@@ -56,11 +56,19 @@ void resample_keys(const std::vector<float>& source_times, const std::vector<T>&
     return out;
 }
 
-// Merges one skinned primitive into the scene mesh. Returns false + sets
-// `err` on unsupported content. Generates sequential indices for
+struct RigidBinding {
+    math::Matrix4x4 bind_world;
+    std::uint32_t joint = 0;
+};
+
+// Merges one primitive into the scene mesh. A rigid binding bakes the node's
+// bind-pose world transform and assigns one full-weight parent joint; a null
+// binding preserves the primitive's smooth skin attributes. Returns false +
+// sets `err` on unsupported content. Generates sequential indices for
 // non-indexed primitives; missing normals/uvs are filled later / with 0.
 [[nodiscard]] bool merge_primitive(const fastgltf::Asset& asset, const fastgltf::Primitive& prim,
-                                   SkinnedMesh& mesh, bool& normals_missing, std::string& err) {
+                                   SkinnedMesh& mesh, bool& normals_missing, std::string& err,
+                                   const RigidBinding* rigid_binding = nullptr) {
     if (prim.type != fastgltf::PrimitiveType::Triangles) {
         err = "gltf: only triangle primitives are supported";
         return false;
@@ -80,7 +88,9 @@ void resample_keys(const std::vector<float>& source_times, const std::vector<T>&
     const std::size_t vertex_count = positions.size();
 
     std::vector<fastgltf::math::f32vec3> normals;
+    bool primitive_has_normals = false;
     if (const fastgltf::Attribute* a = find("NORMAL")) {
+        primitive_has_normals = true;
         read_accessor(asset, a->accessorIndex, normals);
     } else {
         normals.assign(vertex_count, fastgltf::math::f32vec3{0.0F, 0.0F, 0.0F});
@@ -130,6 +140,34 @@ void resample_keys(const std::vector<float>& source_times, const std::vector<T>&
         read_accessor(asset, a->accessorIndex, weights);
     } else {
         weights.assign(vertex_count, fastgltf::math::f32vec4{1.0F, 0.0F, 0.0F, 0.0F});
+    }
+
+    if (rigid_binding != nullptr) {
+        // At bind time world_joint * inverse_bind is identity in the same
+        // coordinate convention as the smooth-skinned primitives. Baking the
+        // rigid node's bind-world transform therefore makes the parent joint
+        // carry it correctly for every subsequent animated joint transform.
+        const math::Matrix4x4 normal_matrix = rigid_binding->bind_world.inverse();
+        for (std::size_t i = 0; i < vertex_count; ++i) {
+            const math::Vector4 p = rigid_binding->bind_world.transform_point(
+                {positions[i][0], positions[i][1], positions[i][2], 1.0F});
+            positions[i] = fastgltf::math::f32vec3{p.x, p.y, p.z};
+            if (primitive_has_normals) {
+                const math::Vector4 n{normals[i][0], normals[i][1], normals[i][2], 0.0F};
+                math::Vector4 transformed{normal_matrix.cols[0].dot3(n),
+                                          normal_matrix.cols[1].dot3(n),
+                                          normal_matrix.cols[2].dot3(n), 0.0F};
+                if (transformed.length3() > 1e-12F) {
+                    transformed = transformed.normalized3();
+                    normals[i] = fastgltf::math::f32vec3{transformed.x, transformed.y,
+                                                         transformed.z};
+                }
+            }
+            for (std::size_t k = 0; k < 4; ++k) {
+                joints[i * 4 + k] = k == 0 ? rigid_binding->joint : 0;
+            }
+            weights[i] = fastgltf::math::f32vec4{1.0F, 0.0F, 0.0F, 0.0F};
+        }
     }
 
     const std::uint32_t base = static_cast<std::uint32_t>(mesh.vertices.size() / 8);
@@ -247,7 +285,8 @@ bool SkinnedScene::select_clip(std::string_view name) noexcept {
 }
 
 std::expected<SkinnedScene, std::string>
-load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index) {
+load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index,
+                  std::span<const std::string_view> excluded_rigid_nodes) {
     fastgltf::Parser parser;
     auto data = fastgltf::GltfDataBuffer::FromPath(path);
     if (data.error() != fastgltf::Error::None) {
@@ -266,11 +305,16 @@ load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index
 
     SkinnedScene scene;
 
-    // ---- Mesh: merge every skinned primitive into one vertex/index set ----
+    // ---- Mesh: merge primitives using the first skin into one vertex set.
+    // Rigid bone-parented nodes are appended after joint remapping below.
     bool normals_missing = false;
     bool any = false;
-    for (const auto& mesh : asset.meshes) {
-        for (const auto& p : mesh.primitives) {
+    for (const fastgltf::Node& node : asset.nodes) {
+        if (!node.meshIndex.has_value() || !node.skinIndex.has_value() ||
+            *node.skinIndex != 0) {
+            continue;
+        }
+        for (const auto& p : asset.meshes[*node.meshIndex].primitives) {
             if (p.findAttribute("JOINTS_0") == p.attributes.end()) {
                 continue;
             }
@@ -280,12 +324,6 @@ load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index
             }
             any = true;
         }
-    }
-    if (!any) {
-        return std::unexpected("gltf: no skinned primitive in " + path.string());
-    }
-    if (normals_missing) {
-        compute_normals(scene.mesh);
     }
 
     // ---- Skeleton: joint order from the skin; parents from the node tree --
@@ -469,6 +507,48 @@ load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index
             }
             break;
         }
+
+        // Many low-poly characters mix a smooth-skinned body with rigid mesh
+        // nodes parented to joints (Robot torso/head/limbs, Mage hat/cape).
+        // They have no JOINTS_0/WEIGHTS_0 attributes, but must still follow
+        // the animated skeleton rather than disappearing from the model.
+        for (std::size_t ni = 0; ni < asset.nodes.size(); ++ni) {
+            const fastgltf::Node& node = asset.nodes[ni];
+            if (!node.meshIndex.has_value() || node.skinIndex.has_value()) {
+                continue;
+            }
+            if (std::ranges::find(excluded_rigid_nodes, std::string_view{node.name}) !=
+                excluded_rigid_nodes.end()) {
+                continue;
+            }
+            std::int32_t bone_old = bone_of_node(ni);
+            std::int32_t ancestor = node_parent[ni];
+            while (bone_old < 0 && ancestor >= 0) {
+                bone_old = bone_of_node(static_cast<std::size_t>(ancestor));
+                if (bone_old < 0) {
+                    ancestor = node_parent[static_cast<std::size_t>(ancestor)];
+                }
+            }
+            if (bone_old < 0) {
+                continue; // Unrelated static scene geometry is out of scope.
+            }
+            const RigidBinding binding{node_world[ni],
+                                       remap[static_cast<std::size_t>(bone_old)]};
+            for (const auto& p : asset.meshes[*node.meshIndex].primitives) {
+                std::string err;
+                if (!merge_primitive(asset, p, scene.mesh, normals_missing, err, &binding)) {
+                    return std::unexpected(err + " in " + path.string());
+                }
+                any = true;
+            }
+        }
+    }
+    if (!any) {
+        return std::unexpected("gltf: no skinned or joint-attached primitive in " +
+                               path.string());
+    }
+    if (normals_missing) {
+        compute_normals(scene.mesh);
     }
 
     // ---- Animation: every named animation -> per-bone tracks ----

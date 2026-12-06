@@ -225,6 +225,8 @@ existing boundary intentionally exposes them (Vulkan is exposed by `vge::gpu`).
   alias-safe pose snapshots. `PoseCrossfade` owns fixed-dt timing/easing and
   interruption continuity. `SkinnedScene` retains all named clips and selects
   by stable IDs; independent channel timelines are merged/resampled on import.
+  Joint-parented rigid meshes must retain their bind-world bake, inverse-
+  transpose normals, remapped full-weight joint, and named-exclusion behavior.
   `AnimationPlayer` owns loop/once playback and clip-aware transitions. Keep
   clip/skeleton storage alive while players hold pointers, and do not describe
   the sandbox scripts as a deterministic general-purpose state machine.

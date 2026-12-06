@@ -1,8 +1,9 @@
 #pragma once
 
 // vge::asset::gltf — glTF 2.0 skinned mesh import (Plan §12, Phase 4).
-// Loads the first skinned mesh primitive + skin + animation of a GLB into
-// engine-native types: the 8-float vertex layout (pos/normal/uv), 8-uint
+// Loads the first skin, its smooth-skinned primitives, rigid mesh nodes
+// parented to joints, and every animation of a GLB into engine-native types:
+// the 8-float vertex layout (pos/normal/uv), 8-uint
 // skin attributes (4 joint indices + 4 weight bit patterns), an
 // anim::Skeleton, and an anim::AnimationClip consumable by evaluate_pose().
 // Assets are engine-convention: Y-up, meters (the Blender exporter applies
@@ -12,8 +13,9 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
-#include <string_view>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <vge/anim/animation.hpp>
@@ -45,8 +47,11 @@ struct SkinnedScene {
 
 // Imports every animation with its source name (or "animation_N" when unnamed).
 // animation_index selects active_clip() (0 = first); select_clip() switches by ID.
-// Duplicate source names are rejected so IDs remain unambiguous.
+// Duplicate source names are rejected so IDs remain unambiguous. Callers may
+// exclude named rigid nodes to select one of an asset's alternate attachments;
+// exclusions never affect smooth-skinned geometry or animation tracks.
 [[nodiscard]] std::expected<SkinnedScene, std::string>
-load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index = 0);
+load_gltf_skinned(const std::filesystem::path& path, std::size_t animation_index = 0,
+                  std::span<const std::string_view> excluded_rigid_nodes = {});
 
 } // namespace vulcanGE::asset
